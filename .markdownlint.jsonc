@@ -1,0 +1,9 @@
+{
+  "default": true,
+  // 正文按 80 列换行；表格与代码块（含 Mermaid 图）不受行长限制。
+  "MD013": {
+    "line_length": 80,
+    "tables": false,
+    "code_blocks": false
+  }
+}
