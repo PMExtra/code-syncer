@@ -21,5 +21,5 @@ Code Syncer 是一个自托管的 Git 同步中继平台。它运行在能够同
 
 ## 当前状态
 
-项目已在 `restart` 分支上重启（见 [ADR-0001](./docs/adr/0001-restart-and-doc-structure.md)），
-目前处于需求与设计阶段。下一步是 M1 纵向切片。
+项目已经重启（见 [ADR-0001](./docs/adr/0001-restart-and-doc-structure.md)），第一版归档在
+`archive/v1` 分支。目前处于需求与设计阶段。下一步是 M1 纵向切片。
