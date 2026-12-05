@@ -1,0 +1,198 @@
+"""Worker main loop: claim, execute with lease keep-alive, report."""
+
+from __future__ import annotations
+
+import logging
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+import httpx
+
+from code_syncer.core.errors import ErrorCode
+from code_syncer.core.protocol import RunResultReport, RunSpec
+from code_syncer.core.redact import redact
+from code_syncer.worker.client import LeaseLost, WorkerClient
+from code_syncer.worker.executor import RunExecutor
+from code_syncer.worker.git import Control, GitSession
+
+log = logging.getLogger(__name__)
+
+
+class _RunLog:
+    """Buffers redacted log lines and ships them in chunks under the run's lease."""
+
+    def __init__(self, client: WorkerClient, spec: RunSpec, secrets: list[str]) -> None:
+        self._client = client
+        self._spec = spec
+        self._secrets = secrets
+        self._lines: list[str] = []
+        self._lock = threading.Lock()
+
+    def write(self, line: str) -> None:
+        stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        with self._lock:
+            self._lines.append(f"{stamp} {redact(line, self._secrets)}\n")
+
+    def flush(self) -> None:
+        with self._lock:
+            lines, self._lines = self._lines, []
+        if not lines:
+            return
+        try:
+            self._client.log(self._spec.run_id, self._spec.lease_token, "".join(lines))
+        except httpx.HTTPError:
+            with self._lock:  # keep them for the next attempt
+                self._lines[:0] = lines
+            raise
+
+
+class WorkerAgent:
+    def __init__(
+        self,
+        client: WorkerClient,
+        cache_root: Path,
+        *,
+        max_concurrency: int = 4,
+        poll_seconds: float = 2.0,
+    ) -> None:
+        self.client = client
+        self.cache_root = cache_root
+        self.max_concurrency = max_concurrency
+        self.poll_seconds = poll_seconds
+        self.report_retry_max_seconds = 30.0
+        self.report_give_up_seconds = 300.0
+        self._active = 0
+        self._lock = threading.Lock()
+
+    def run_once(self) -> int:
+        """Claim and execute runs synchronously; returns how many ran."""
+        specs = self.client.claim(self.max_concurrency)
+        for spec in specs:
+            self.execute(spec)
+        return len(specs)
+
+    def run_forever(self, stop: threading.Event) -> None:
+        last_heartbeat = 0.0
+        with ThreadPoolExecutor(self.max_concurrency, thread_name_prefix="run") as pool:
+            while not stop.is_set():
+                try:
+                    if time.monotonic() - last_heartbeat > 30:
+                        self.client.heartbeat(self._active)
+                        last_heartbeat = time.monotonic()
+                    with self._lock:
+                        free = self.max_concurrency - self._active
+                    if free > 0:
+                        for spec in self.client.claim(free):
+                            with self._lock:
+                                self._active += 1
+                            pool.submit(self._execute_counted, spec)
+                except (httpx.HTTPError, LeaseLost) as exc:
+                    log.warning("server unreachable: %s", exc)
+                stop.wait(self.poll_seconds)
+
+    def _execute_counted(self, spec: RunSpec) -> None:
+        try:
+            self.execute(spec)
+        except Exception:
+            log.exception("run %s failed unexpectedly", spec.run_id)
+        finally:
+            with self._lock:
+                self._active -= 1
+
+    def execute(self, spec: RunSpec) -> None:
+        secrets = [e.credential.secret for e in spec.remotes]
+        control = Control(deadline=time.monotonic() + spec.timeout_seconds)
+        run_log = _RunLog(self.client, spec, secrets)
+        lost = threading.Event()
+        done = threading.Event()
+
+        def keep_lease() -> None:
+            interval = max(1.0, spec.lease_seconds / 3)
+            renewed = time.monotonic()
+            while not done.wait(interval):
+                try:
+                    lease = self.client.renew(spec.run_id, spec.lease_token)
+                    renewed = time.monotonic()
+                    if lease.cancel:
+                        control.cancel.set()
+                    run_log.flush()
+                except LeaseLost:
+                    lost.set()
+                    control.cancel.set()
+                    return
+                except httpx.HTTPError as exc:
+                    log.warning("lease renewal failed for %s: %s", spec.run_id, exc)
+                    if time.monotonic() - renewed > spec.lease_seconds:
+                        # Unrenewed for a whole lease: the Server has given the run up.
+                        lost.set()
+                        control.cancel.set()
+                        return
+
+        # The lease is kept alive until the result is delivered, so that a Server restart
+        # or network blip right after the push cannot lose the record of what changed.
+        keeper = threading.Thread(target=keep_lease, name=f"lease-{spec.run_id}", daemon=True)
+        keeper.start()
+        try:
+            report = self._run(spec, control, run_log, secrets)
+            self._deliver(spec, report, run_log, lost)
+        finally:
+            done.set()
+            keeper.join()
+
+    def _run(
+        self, spec: RunSpec, control: Control, run_log: _RunLog, secrets: list[str]
+    ) -> RunResultReport:
+        try:
+            git = GitSession(control, run_log.write, secrets)
+        except OSError as exc:
+            log.exception("cannot prepare scratch space for run %s", spec.run_id)
+            return RunResultReport(
+                lease_token=spec.lease_token,
+                error_code=ErrorCode.INTERNAL_ERROR,
+                error_message=f"worker cannot prepare scratch space: {type(exc).__name__}",
+            )
+        try:
+            run_log.write(f"run {spec.run_id} revision {spec.revision} scope {spec.scope or 'all'}")
+            return RunExecutor(spec, self.cache_root, git).execute()
+        finally:
+            git.close()
+
+    def _deliver(
+        self, spec: RunSpec, report: RunResultReport, run_log: _RunLog, lost: threading.Event
+    ) -> None:
+        """Report the result, retrying with backoff while the lease is held.
+
+        Retrying is bounded: when the Server keeps refusing the result, the lease is left
+        to lapse and the Server fails the run itself, rather than the run staying
+        ``running`` for as long as renewals succeed. A cancel request does not shorten
+        this: the result of a canceled run needs delivering like any other.
+        """
+        give_up_at = time.monotonic() + self.report_give_up_seconds
+        delay = 1.0
+        while not lost.is_set():
+            try:
+                run_log.flush()
+            except LeaseLost:
+                break
+            except httpx.HTTPError as exc:  # the log must not hold back the result
+                log.warning("log upload failed for %s: %s", spec.run_id, exc)
+            try:
+                self.client.report(spec.run_id, report)
+                return
+            except LeaseLost:
+                break
+            except httpx.HTTPStatusError as exc:
+                if exc.response.status_code < 500:
+                    log.error("result of run %s refused: %s", spec.run_id, exc)
+                    return
+                log.warning("result upload failed for %s: %s", spec.run_id, exc)
+            except httpx.HTTPError as exc:
+                log.warning("result upload failed for %s: %s", spec.run_id, exc)
+            if time.monotonic() >= give_up_at:
+                log.error("giving up reporting run %s; its lease will expire", spec.run_id)
+                return
+            lost.wait(min(delay, self.report_retry_max_seconds))
+            delay *= 2
+        log.warning("abandoned run %s: lease lost", spec.run_id)

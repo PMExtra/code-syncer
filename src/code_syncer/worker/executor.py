@@ -1,0 +1,333 @@
+"""Executes one run: list refs, fetch, plan, fast-forward check, leased push (design §8)."""
+
+from __future__ import annotations
+
+import hashlib
+import logging
+import shutil
+from collections.abc import Iterable
+from datetime import UTC, datetime
+from pathlib import Path
+
+from code_syncer.core.errors import ErrorCode
+from code_syncer.core.plan import (
+    Action,
+    ItemStatus,
+    PlanItem,
+    apply_fast_forward,
+    compute_plan,
+    source_candidates,
+)
+from code_syncer.core.protocol import RefResultReport, RemoteSpec, RunResultReport, RunSpec
+from code_syncer.core.refs import is_valid_ref_name
+from code_syncer.core.rules import Rule, make_rule
+from code_syncer.worker.git import Canceled, GitError, GitSession, is_plain_http
+
+log = logging.getLogger(__name__)
+
+SOURCE_NS = "refs/code-syncer/source/"
+PUSH_BATCH = 100
+FETCH_ATTEMPTS = 3
+
+
+def _rules(spec: RunSpec) -> list[Rule]:
+    return [
+        make_rule(
+            r.key, r.source_pattern, r.target_pattern, r.excludes, r.non_ff, r.prune, r.targets
+        )
+        for r in spec.rules
+    ]
+
+
+def fingerprint(rules: Iterable[Rule], refs: dict[str, str]) -> str:
+    """Fingerprint of the source refs the rules care about (design §9.5)."""
+    rules = list(rules)
+    watched = sorted(
+        (r, s) for r, s in refs.items() if any(x.source.match(r) is not None for x in rules)
+    )
+    return hashlib.sha256("\n".join(f"{s} {r}" for r, s in watched).encode()).hexdigest()
+
+
+def parse_ls_remote(output: str) -> dict[str, str]:
+    refs = {}
+    for line in output.split("\n"):  # not splitlines(): U+2028 and friends are legal in refs
+        sha, _, ref = line.partition("\t")
+        if ref.startswith("refs/") and not ref.endswith("^{}"):
+            refs[ref] = sha
+    return refs
+
+
+def parse_porcelain(output: str) -> dict[str, tuple[str, str]]:
+    """Map target ref -> (flag, summary) from ``git push --porcelain``."""
+    results = {}
+    for line in output.split("\n"):
+        parts = line.split("\t")
+        if len(parts) < 3 or len(parts[0]) != 1:
+            continue
+        _, _, dst = parts[1].partition(":")
+        results[dst] = (parts[0], parts[2])
+    return results
+
+
+class RunExecutor:
+    def __init__(self, spec: RunSpec, cache_root: Path, git: GitSession) -> None:
+        self.spec = spec
+        self.git = git
+        self.repo = cache_root / f"{spec.job_id}.git"
+        self.source = next(e for e in spec.remotes if e.role == "source")
+        self.targets = [e for e in spec.remotes if e.role == "target"]
+        self.items: list[PlanItem] = []
+        self.scanned_at: datetime | None = None
+
+    # -- result helpers --
+
+    def _report(
+        self,
+        *,
+        error: ErrorCode | None = None,
+        message: str = "",
+        remote_id: str | None = None,
+        fp: str | None = None,
+        canceled: bool = False,
+    ) -> RunResultReport:
+        for item in self.items:
+            if item.status is ItemStatus.PENDING:
+                if self.spec.dry_run and error is None:
+                    item.status = ItemStatus.PLANNED
+                else:
+                    item.fail(error or ErrorCode.INTERNAL_ERROR, "not executed: run aborted")
+        return RunResultReport(
+            lease_token=self.spec.lease_token,
+            canceled=canceled,
+            error_code=None if canceled else error,
+            error_message=message,
+            error_remote_id=remote_id,
+            source_fingerprint=fp,
+            scanned_at=self.scanned_at,
+            ref_results=[
+                RefResultReport(
+                    target_remote_id=i.target_remote_id,
+                    rule_key=i.rule_key,
+                    source_ref=i.source_ref,
+                    source_sha=i.source_sha,
+                    target_ref=i.target_ref,
+                    old_sha=i.old_sha,
+                    new_sha=i.new_sha,
+                    action=i.action,
+                    status=i.status,
+                    reason_code=i.reason_code,
+                    message=i.message,
+                )
+                for i in self.items
+            ],
+        )
+
+    # -- steps --
+
+    def _ensure_cache(self) -> None:
+        if self.repo.exists():
+            check = self.git.run(
+                ["rev-parse", "--is-bare-repository"], cwd=self.repo, check=False, quiet=True
+            )
+            if check.returncode == 0 and check.stdout.strip() == "true":
+                return
+            self.git.log(f"cache {self.repo.name} is corrupt; rebuilding")
+            shutil.rmtree(self.repo)
+        self.repo.parent.mkdir(parents=True, exist_ok=True)
+        self.git.run(["init", "--bare", "--quiet", str(self.repo)])
+
+    def _ls_remote(self, remote: RemoteSpec) -> dict[str, str]:
+        return parse_ls_remote(
+            self.git.run(["ls-remote", remote.url], cwd=self.repo, remote=remote).stdout
+        )
+
+    def _cached_source_refs(self) -> dict[str, str]:
+        out = self.git.run(
+            ["for-each-ref", "--format=%(objectname) %(refname)", SOURCE_NS], cwd=self.repo
+        ).stdout
+        cached = {}
+        for line in out.split("\n"):
+            sha, _, ref = line.partition(" ")
+            if ref:
+                cached[ref[len(SOURCE_NS) :]] = sha
+        return cached
+
+    def _fetch(self, refs: list[str], source_refs: dict[str, str]) -> dict[str, str]:
+        # Drop cached refs the source no longer has: besides growing forever, a leftover
+        # ``release`` blocks fetching ``release/1.0`` (directory/file conflict) and back.
+        stale = [r for r in self._cached_source_refs() if r not in source_refs]
+        if stale:
+            self.git.run(
+                ["update-ref", "--stdin"],
+                cwd=self.repo,
+                stdin="".join(f"delete {SOURCE_NS}{r}\n" for r in stale),
+            )
+        refspecs = "".join(f"+{r}:{SOURCE_NS}{r}\n" for r in refs)
+        self.git.run(
+            ["fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "--stdin", self.source.url],
+            cwd=self.repo,
+            remote=self.source,
+            stdin=refspecs,
+        )
+        return self._cached_source_refs()
+
+    def _is_fast_forward(self, old: str, new: str) -> bool:
+        present = self.git.run(
+            ["cat-file", "-e", f"{old}^{{commit}}"], cwd=self.repo, check=False, quiet=True
+        )
+        if present.returncode != 0:
+            return False  # old tip unknown to the source history: cannot be an ancestor
+        res = self.git.run(["merge-base", "--is-ancestor", old, new], cwd=self.repo, check=False)
+        if res.returncode in (0, 1):
+            return res.returncode == 0
+        raise self.git.error(res.stderr, limit=2000)
+
+    def _push(self, remote: RemoteSpec, items: list[PlanItem]) -> None:
+        for start in range(0, len(items), PUSH_BATCH):
+            batch = items[start : start + PUSH_BATCH]
+            args = ["push", "--porcelain", "--no-verify", remote.url]
+            for i in batch:
+                args.append(f"--force-with-lease={i.target_ref}:{i.old_sha or ''}")
+            for i in batch:
+                args.append(
+                    f":{i.target_ref}"
+                    if i.action is Action.DELETE
+                    else f"{i.new_sha}:{i.target_ref}"
+                )
+            res = self.git.run(args, cwd=self.repo, remote=remote, check=False)
+            outcome = parse_porcelain(res.stdout)
+            fallback: GitError | None = None
+            for i in batch:
+                if i.target_ref not in outcome:
+                    if fallback is None:
+                        fallback = self.git.error(res.stderr, limit=500)
+                    i.fail(fallback.code, fallback.message or "push failed")
+                    continue
+                flag, summary = outcome[i.target_ref]
+                if flag in " +*-=":
+                    i.status = ItemStatus.SUCCESS
+                elif "stale info" in summary or "fetch first" in summary:
+                    i.fail(ErrorCode.TARGET_CHANGED, "target ref changed after planning")
+                else:
+                    i.fail(ErrorCode.PUSH_REJECTED, summary)
+
+    # -- main --
+
+    def execute(self) -> RunResultReport:
+        rules = _rules(self.spec)
+        for remote in self.spec.remotes:
+            if is_plain_http(remote):
+                self.git.log(
+                    f"WARNING: remote {remote.name} uses plain HTTP; credentials and code "
+                    "are sent unencrypted"
+                )
+        try:
+            self._ensure_cache()
+            try:
+                source_refs = self._ls_remote(self.source)
+            except GitError as exc:
+                return self._report(
+                    error=exc.code, message=f"source: {exc.message}", remote_id=self.source.id
+                )
+            target_refs: dict[str, dict[str, str]] = {}
+            target_errors: dict[str, GitError] = {}
+            for remote in self.targets:
+                try:
+                    target_refs[remote.id] = self._ls_remote(remote)
+                except GitError as exc:
+                    target_refs[remote.id] = {}
+                    target_errors[remote.id] = exc
+            self.scanned_at = datetime.now(UTC)
+            if len(target_errors) == len(self.targets):
+                remote_id, target_error = next(iter(target_errors.items()))
+                return self._report(
+                    error=target_error.code,
+                    message=f"targets: {target_error.message}",
+                    remote_id=remote_id,
+                )
+
+            # A source ref deleted between listing and fetching makes git refuse the whole
+            # fetch; list again and go on with the refs that are still there.
+            for attempt in range(FETCH_ATTEMPTS):
+                # Names git itself would refuse (such as the escaped form of a non-UTF-8
+                # name) are not fetched; the plan fails those refs one by one.
+                candidates = [
+                    r
+                    for r in source_candidates(rules, source_refs, self.spec.scope)
+                    if is_valid_ref_name(r)
+                ]
+                if not candidates:
+                    break
+                try:
+                    local = self._fetch(candidates, source_refs)
+                except GitError as exc:
+                    vanished = "couldn't find remote ref" in exc.message.lower()
+                    if not vanished or attempt == FETCH_ATTEMPTS - 1:
+                        # A source that keeps changing ends retryably ("source-ref-vanished").
+                        return self._report(
+                            error=exc.code,
+                            message=f"fetch: {exc.message}",
+                            remote_id=self.source.id,
+                        )
+                    self.git.log("a source ref disappeared during the run; listing again")
+                    try:
+                        source_refs = self._ls_remote(self.source)
+                    except GitError as relist:
+                        return self._report(
+                            error=relist.code,
+                            message=f"source: {relist.message}",
+                            remote_id=self.source.id,
+                        )
+                    continue
+                source_refs.update({r: local[r] for r in candidates if r in local})
+                break
+            fp = fingerprint(rules, source_refs)
+
+            self.items = compute_plan(rules, source_refs, target_refs, self.spec.scope)
+            for item in self.items:
+                if item.status is ItemStatus.PENDING and not is_valid_ref_name(item.target_ref):
+                    item.fail(
+                        ErrorCode.INVALID_REF_NAME, f"invalid target ref name: {item.target_ref}"
+                    )
+            for remote_id, target_error in target_errors.items():
+                self._fail_target(remote_id, target_error)
+            self.git.log(f"plan: {len(self.items)} item(s)")
+            if self.spec.dry_run:
+                return self._report(fp=fp)
+
+            for item in self.items:
+                if item.action is Action.UPDATE and item.status is ItemStatus.PENDING:
+                    ff = self._is_fast_forward(item.old_sha or "", item.new_sha or "")
+                    apply_fast_forward(item, ff)
+            for remote in self.targets:
+                pending = [
+                    i for i in self.items if i.target_remote_id == remote.id and i.needs_push
+                ]
+                if pending:
+                    self._push(remote, pending)
+            names = {e.id: e.name for e in self.spec.remotes}
+            for i in self.items:
+                self.git.log(
+                    f"[{names.get(i.target_remote_id, i.target_remote_id)}] "
+                    f"{i.target_ref}: {i.action} {i.status}"
+                    + (f" {i.reason_code}" if i.reason_code else "")
+                )
+            return self._report(fp=fp)
+        except Canceled:
+            return self._report(error=ErrorCode.CANCELED, message="canceled", canceled=True)
+        except GitError as exc:
+            return self._report(error=exc.code, message=exc.message)
+        except Exception as exc:
+            log.exception("run %s failed", self.spec.run_id)
+            return self._report(error=ErrorCode.INTERNAL_ERROR, message=type(exc).__name__)
+
+    def _fail_target(self, remote_id: str, exc: GitError) -> None:
+        message = f"cannot list target refs: {exc.message}"
+        for i in self.items:
+            if i.target_remote_id == remote_id and i.status is not ItemStatus.FAILED:
+                i.fail(exc.code, message)
+        # The failure belongs to the target, not to a ref: this item (no ref names) keeps
+        # it visible when nothing was planned and makes a retry repeat the run's scope.
+        item = PlanItem(remote_id, "", "", None, "", None, None, Action.NOOP)
+        item.fail(exc.code, message)
+        self.items.append(item)

@@ -1,0 +1,476 @@
+"""Sync job configuration: validation, persistence and config revisions.
+
+REQ-JOB-01/02, REQ-RULE-01/02, REQ-AUD-05, design §4.3 and §14.1.
+"""
+
+from __future__ import annotations
+
+from collections import Counter
+from collections.abc import Sequence
+from typing import Any
+
+from sqlalchemy import func, select, update
+from sqlalchemy.orm.attributes import set_committed_value
+
+from code_syncer.core.protocol import RuleSpec
+from code_syncer.core.refs import PatternError
+from code_syncer.core.rules import (
+    DEFAULT_MIRROR_NAMESPACES,
+    literal_collisions,
+    make_rule,
+    mirror_rules,
+)
+from code_syncer.core.snapshot import content_hash
+from code_syncer.server import audit
+from code_syncer.server.errors import ApiError, unprocessable
+from code_syncer.server.models import (
+    Credential,
+    GitServer,
+    JobConfigRevision,
+    JobRemote,
+    SyncJob,
+    SyncRule,
+    utcnow,
+)
+from code_syncer.server.schemas import JobIn, JobOut, RemoteOut, RuleOut
+from code_syncer.server.services import runs as run_service
+from code_syncer.server.team_scope import TeamContext
+
+SUPPORTED_CREDENTIAL_KINDS = frozenset({"token", "basic"})
+
+
+def normalize_repo_path(path: str) -> str:
+    cleaned = path.strip().strip("/")
+    if not cleaned or "://" in cleaned or any(p in ("", ".", "..") for p in cleaned.split("/")):
+        raise unprocessable(f"invalid repository path: {path!r}")
+    return cleaned
+
+
+def _validate(ctx: TeamContext, data: JobIn) -> dict[str, str]:
+    """Validate and return the normalized repo path per remote name."""
+    names = Counter(remote.name for remote in data.remotes)
+    dup = [n for n, c in names.items() if c > 1]
+    if dup:
+        raise unprocessable("remote names must be unique", names=dup)
+    enabled = [remote for remote in data.remotes if remote.enabled]
+    if sum(1 for remote in enabled if remote.role == "source") != 1:
+        raise unprocessable("a job needs exactly one enabled source remote")
+    if not any(remote.role == "target" for remote in enabled):
+        raise unprocessable("a job needs at least one enabled target remote")
+
+    paths: dict[str, str] = {}
+    seen: dict[tuple[str, str], str] = {}
+    for remote in data.remotes:
+        server = ctx.db.get(GitServer, remote.git_server_id)
+        if server is None or server.deleted_at is not None:
+            raise unprocessable("unknown git server", remote=remote.name)
+        if not server.http_url:
+            raise unprocessable("git server has no HTTPS URL", remote=remote.name)
+        cred = ctx.db.scalars(
+            ctx.select(Credential).where(Credential.id == remote.credential_id)
+        ).first()
+        if cred is None:
+            raise unprocessable("unknown credential", remote=remote.name)
+        if cred.git_server_id != remote.git_server_id:
+            raise unprocessable("credential belongs to another git server", remote=remote.name)
+        if cred.kind not in SUPPORTED_CREDENTIAL_KINDS:
+            raise unprocessable(f"credential kind {cred.kind} is not supported yet")
+        path = normalize_repo_path(remote.repo_path)
+        key = (remote.git_server_id, path)
+        if key in seen:
+            # Also guarantees the source is never a target (REQ-JOB-02).
+            raise unprocessable(
+                "the same repository appears twice in one job", remotes=[seen[key], remote.name]
+            )
+        seen[key] = remote.name
+        paths[remote.name] = path
+
+    target_names = {remote.name for remote in data.remotes if remote.role == "target"}
+    if data.mode == "mirror":
+        if data.rules:
+            raise unprocessable("mirror mode does not take explicit rules")
+        try:
+            mirror_rules(data.mirror_namespaces or DEFAULT_MIRROR_NAMESPACES)
+        except PatternError as exc:
+            raise unprocessable(str(exc)) from exc
+        return paths
+
+    if not data.rules:
+        raise unprocessable("mapping mode needs at least one rule")
+    parsed = []
+    for index, r in enumerate(data.rules):
+        if r.targets is not None:
+            unknown = [t for t in r.targets if t not in target_names]
+            if unknown or not r.targets:
+                raise unprocessable(
+                    "rule targets must be target remote names", rule=index, unknown=unknown
+                )
+        try:
+            parsed.append(
+                make_rule(
+                    str(index),
+                    r.source_pattern,
+                    r.target_pattern,
+                    r.excludes,
+                    r.non_ff,
+                    r.prune,
+                    r.targets,
+                )
+            )
+        except PatternError as exc:
+            raise unprocessable(str(exc), rule=index) from exc
+    collisions = literal_collisions(parsed)
+    if collisions:
+        a, b = collisions[0]
+        raise unprocessable("two rules write the same target ref", rules=[int(a.key), int(b.key)])
+    return paths
+
+
+def _sync_children(ctx: TeamContext, job: SyncJob, data: JobIn, paths: dict[str, str]) -> None:
+    db = ctx.db
+    existing_remotes = {
+        e.id: e
+        for e in db.scalars(
+            select(JobRemote).where(JobRemote.job_id == job.id, JobRemote.deleted_at.is_(None))
+        )
+    }
+    kept: set[str] = set()
+    by_name: dict[str, JobRemote] = {}
+    for remote in data.remotes:
+        if remote.id is not None:
+            row = existing_remotes.get(remote.id)
+            if row is None:
+                raise unprocessable("unknown remote id", remote=remote.name)
+        else:
+            row = JobRemote(job_id=job.id)
+            db.add(row)
+        row.name, row.role, row.git_server_id = remote.name, remote.role, remote.git_server_id
+        row.repo_path, row.credential_id, row.enabled = (
+            paths[remote.name],
+            remote.credential_id,
+            remote.enabled,
+        )
+        by_name[remote.name] = row
+        if remote.id:
+            kept.add(remote.id)
+    now = utcnow()
+    for remote_id, row in existing_remotes.items():
+        if remote_id not in kept:
+            row.deleted_at = now
+    db.flush()
+
+    existing_rules = {
+        r.id: r
+        for r in db.scalars(
+            select(SyncRule).where(SyncRule.job_id == job.id, SyncRule.deleted_at.is_(None))
+        )
+    }
+    kept_rules: set[str] = set()
+    for position, r in enumerate(data.rules if data.mode == "mapping" else []):
+        if r.id is not None:
+            rule = existing_rules.get(r.id)
+            if rule is None:
+                raise unprocessable("unknown rule id", rule=position)
+            kept_rules.add(r.id)
+        else:
+            rule = SyncRule(job_id=job.id)
+            db.add(rule)
+        rule.position = position
+        rule.source_pattern = r.source_pattern
+        rule.target_pattern = r.target_pattern or r.source_pattern
+        rule.excludes = list(r.excludes)
+        rule.non_ff = r.non_ff.value
+        rule.prune = r.prune
+        rule.target_remote_ids = (
+            None if r.targets is None else [by_name[name].id for name in r.targets]
+        )
+    for rid, rule in existing_rules.items():
+        if rid not in kept_rules:
+            rule.deleted_at = now
+    db.flush()
+
+
+def _remotes(ctx: TeamContext, job: SyncJob) -> list[JobRemote]:
+    return list(
+        ctx.db.scalars(
+            select(JobRemote)
+            .where(JobRemote.job_id == job.id, JobRemote.deleted_at.is_(None))
+            .order_by(JobRemote.role.desc(), JobRemote.name)
+        )
+    )
+
+
+def _rules(ctx: TeamContext, job: SyncJob) -> list[SyncRule]:
+    return list(
+        ctx.db.scalars(
+            select(SyncRule)
+            .where(SyncRule.job_id == job.id, SyncRule.deleted_at.is_(None))
+            .order_by(SyncRule.position)
+        )
+    )
+
+
+def build_snapshot(ctx: TeamContext, job: SyncJob) -> dict[str, Any]:
+    """Executable configuration only; ids included, no secrets (design §14.1)."""
+    return {
+        "mode": job.mode,
+        "mirror_namespaces": list(job.mirror_namespaces),
+        "timeout_seconds": job.timeout,
+        "poll_interval_seconds": job.poll_interval,
+        "reconcile_interval_seconds": job.reconcile_interval,
+        "remotes": [
+            {
+                "id": e.id,
+                "name": e.name,
+                "role": e.role,
+                "git_server_id": e.git_server_id,
+                "repo_path": e.repo_path,
+                "credential_id": e.credential_id,
+                "enabled": e.enabled,
+            }
+            for e in _remotes(ctx, job)
+        ],
+        "rules": [
+            {
+                "id": r.id,
+                "position": r.position,
+                "source_pattern": r.source_pattern,
+                "target_pattern": r.target_pattern,
+                "excludes": list(r.excludes),
+                "non_ff": r.non_ff,
+                "prune": r.prune,
+                "target_remote_ids": r.target_remote_ids,
+            }
+            for r in _rules(ctx, job)
+        ],
+    }
+
+
+def version_conflict(current: int) -> ApiError:
+    return ApiError(
+        412,
+        "VERSION_CONFLICT",
+        "the job was changed by someone else; reload it and apply your changes again",
+        {"current_version": current},
+    )
+
+
+def check_version(job: SyncJob, expected: int | None) -> None:
+    if expected is not None and job.version != expected:
+        raise version_conflict(job.version)
+
+
+def _bump_version(ctx: TeamContext, job: SyncJob, expected: int) -> None:
+    """Compare-and-set the version in one statement so concurrent saves cannot both win."""
+    result = ctx.db.execute(
+        update(SyncJob)
+        .where(SyncJob.id == job.id, SyncJob.version == expected)
+        .values(version=expected + 1)
+        .execution_options(synchronize_session=False)
+    )
+    if result.rowcount != 1:  # type: ignore[attr-defined]
+        current = ctx.db.scalar(select(SyncJob.version).where(SyncJob.id == job.id))
+        raise version_conflict(current or 0)
+    set_committed_value(job, "version", expected + 1)
+
+
+def save_job(
+    ctx: TeamContext, job: SyncJob | None, data: JobIn, expected_version: int | None = None
+) -> tuple[SyncJob, bool]:
+    """Create or replace a job. Returns (job, revision_created).
+
+    Replacing requires ``expected_version`` (optimistic concurrency, design §15).
+    """
+    if job is not None:
+        if expected_version is None:
+            raise ValueError("expected_version is required when replacing a job")
+        check_version(job, expected_version)
+    paths = _validate(ctx, data)
+    creating = job is None
+    if job is None:
+        job = SyncJob(team_id=ctx.team_id)
+        ctx.db.add(job)
+    before = (
+        None
+        if creating
+        else {
+            "name": job.name,
+            "enabled": job.enabled,
+            "revision": current_revision_number(ctx, job),
+        }
+    )
+    was_enabled = job.enabled
+    job.name = data.name
+    job.mode = data.mode
+    job.mirror_namespaces = (
+        list(data.mirror_namespaces or DEFAULT_MIRROR_NAMESPACES) if data.mode == "mirror" else []
+    )
+    job.enabled = data.enabled
+    job.timeout = data.timeout_seconds
+    ctx.db.flush()
+    _sync_children(ctx, job, data, paths)
+
+    snapshot = build_snapshot(ctx, job)
+    digest = content_hash(snapshot)
+    current = ctx.db.get(JobConfigRevision, job.current_revision_id or "")
+    created = current is None or current.content_hash != digest
+    if created:
+        number = (
+            ctx.db.scalar(
+                select(func.max(JobConfigRevision.number)).where(JobConfigRevision.job_id == job.id)
+            )
+            or 0
+        ) + 1
+        revision = JobConfigRevision(
+            job_id=job.id,
+            number=number,
+            content_hash=digest,
+            snapshot=snapshot,
+            created_by=ctx.user.id,
+        )
+        ctx.db.add(revision)
+        ctx.db.flush()
+        job.current_revision_id = revision.id
+
+    if was_enabled and not job.enabled:
+        run_service.cancel_queued_runs(ctx.db, job, "job disabled")
+    after = {
+        "name": job.name,
+        "enabled": job.enabled,
+        "revision": current_revision_number(ctx, job),
+    }
+    if not creating and before != after and expected_version is not None:
+        _bump_version(ctx, job, expected_version)
+    if before != after:
+        audit.record(
+            ctx.db,
+            "job.create" if creating else "job.update",
+            "sync_job",
+            job.id,
+            actor_user_id=ctx.user.id,
+            team_id=ctx.team_id,
+            before=before,
+            after=after,
+        )
+    return job, created
+
+
+def delete_job(ctx: TeamContext, job: SyncJob, expected_version: int | None = None) -> None:
+    check_version(job, expected_version)
+    job.deleted_at = utcnow()
+    run_service.cancel_queued_runs(ctx.db, job, "job deleted")
+    audit.record(
+        ctx.db,
+        "job.delete",
+        "sync_job",
+        job.id,
+        actor_user_id=ctx.user.id,
+        team_id=ctx.team_id,
+        before={"name": job.name},
+    )
+
+
+def current_revision_number(ctx: TeamContext, job: SyncJob) -> int | None:
+    if not job.current_revision_id:
+        return None
+    rev = ctx.db.get(JobConfigRevision, job.current_revision_id)
+    return None if rev is None else rev.number
+
+
+def job_out(ctx: TeamContext, job: SyncJob) -> JobOut:
+    return jobs_out(ctx, [job])[0]
+
+
+def jobs_out(ctx: TeamContext, jobs: Sequence[SyncJob]) -> list[JobOut]:
+    """Output form of several jobs, loading their children in one query per table."""
+    ids = [j.id for j in jobs]
+    remotes: dict[str, list[JobRemote]] = {i: [] for i in ids}
+    for remote in ctx.db.scalars(
+        select(JobRemote)
+        .where(JobRemote.job_id.in_(ids), JobRemote.deleted_at.is_(None))
+        .order_by(JobRemote.role.desc(), JobRemote.name)
+    ):
+        remotes[remote.job_id].append(remote)
+    rules: dict[str, list[SyncRule]] = {i: [] for i in ids}
+    for rule in ctx.db.scalars(
+        select(SyncRule)
+        .where(SyncRule.job_id.in_(ids), SyncRule.deleted_at.is_(None))
+        .order_by(SyncRule.position)
+    ):
+        rules[rule.job_id].append(rule)
+    revision_ids = [j.current_revision_id for j in jobs if j.current_revision_id]
+    revisions = {
+        row.id: row.number
+        for row in ctx.db.execute(
+            select(JobConfigRevision.id, JobConfigRevision.number).where(
+                JobConfigRevision.id.in_(revision_ids)
+            )
+        )
+    }
+    return [
+        _job_out(job, remotes[job.id], rules[job.id], revisions.get(job.current_revision_id or ""))
+        for job in jobs
+    ]
+
+
+def _job_out(
+    job: SyncJob, remotes: list[JobRemote], rules: list[SyncRule], revision: int | None
+) -> JobOut:
+    names = {e.id: e.name for e in remotes}
+    return JobOut(
+        id=job.id,
+        name=job.name,
+        version=job.version,
+        mode=job.mode,
+        mirror_namespaces=list(job.mirror_namespaces),
+        enabled=job.enabled,
+        timeout_seconds=job.timeout,
+        health=job.health,
+        current_revision=revision,
+        remotes=[RemoteOut.model_validate(e) for e in remotes],
+        rules=[
+            RuleOut(
+                id=r.id,
+                position=r.position,
+                source_pattern=r.source_pattern,
+                target_pattern=r.target_pattern,
+                excludes=list(r.excludes),
+                non_ff=r.non_ff,  # type: ignore[arg-type]
+                prune=r.prune,
+                target_remote_ids=r.target_remote_ids,
+                targets=None
+                if r.target_remote_ids is None
+                else [names.get(i, i) for i in r.target_remote_ids],
+            )
+            for r in rules
+        ],
+        created_at=job.created_at,
+        updated_at=job.updated_at,
+    )
+
+
+def rules_from_snapshot(snapshot: dict[str, Any]) -> list[RuleSpec]:
+    """Effective rules of a revision; mirror mode expands to its preset (design §7.4)."""
+    if snapshot["mode"] == "mirror":
+        return [
+            RuleSpec(
+                key=r.key,
+                source_pattern=r.source.text,
+                target_pattern=r.target.text,
+                non_ff=r.non_ff,
+                prune=r.prune,
+            )
+            for r in mirror_rules(snapshot["mirror_namespaces"] or DEFAULT_MIRROR_NAMESPACES)
+        ]
+    return [
+        RuleSpec(
+            key=r["id"],
+            source_pattern=r["source_pattern"],
+            target_pattern=r["target_pattern"],
+            excludes=r["excludes"],
+            non_ff=r["non_ff"],
+            prune=r["prune"],
+            targets=r["target_remote_ids"],
+        )
+        for r in sorted(snapshot["rules"], key=lambda r: int(r["position"]))
+    ]

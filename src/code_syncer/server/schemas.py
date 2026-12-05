@@ -1,0 +1,360 @@
+"""API request and response models."""
+
+from __future__ import annotations
+
+from datetime import datetime
+from typing import Any, Literal
+
+from pydantic import BaseModel, ConfigDict, Field
+
+from code_syncer.core.rules import NonFastForward
+
+Name = Field(min_length=1, max_length=100)
+Slug = Field(min_length=1, max_length=64, pattern=r"^[a-z0-9][a-z0-9-]*$")
+Access = Literal["hidden", "visible", "read", "write"]
+RoleName = Literal["owner", "maintainer", "operator", "viewer"]
+
+
+class OrmModel(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+
+class Page[T](BaseModel):
+    items: list[T]
+    next_cursor: str | None = None
+
+
+# ---- auth -----------------------------------------------------------------
+
+
+class LoginIn(BaseModel):
+    username: str = Field(max_length=100)
+    password: str = Field(max_length=200)
+
+
+class PasswordChangeIn(BaseModel):
+    old_password: str
+    new_password: str = Field(min_length=10, max_length=200)
+
+
+class UserOut(OrmModel):
+    id: str
+    username: str
+    display_name: str
+    email: str
+    is_platform_admin: bool
+    must_change_password: bool
+    status: str
+
+
+class TeamMembershipOut(BaseModel):
+    slug: str
+    name: str
+    role: RoleName
+
+
+class MeOut(BaseModel):
+    user: UserOut
+    teams: list[TeamMembershipOut]
+    csrf_token: str
+
+
+# ---- admin ----------------------------------------------------------------
+
+
+class UserIn(BaseModel):
+    username: str = Field(min_length=1, max_length=100, pattern=r"^[A-Za-z0-9_.@-]+$")
+    display_name: str = ""
+    email: str = ""
+    is_platform_admin: bool = False
+
+
+class UserCreatedOut(BaseModel):
+    user: UserOut
+    initial_password: str
+
+
+class TeamIn(BaseModel):
+    slug: str = Slug
+    name: str = Field(min_length=1, max_length=200)
+
+
+class TeamOut(OrmModel):
+    id: str
+    slug: str
+    name: str
+    status: str
+    created_at: datetime
+
+
+class MemberIn(BaseModel):
+    username: str
+    role: RoleName
+
+
+class MemberOut(BaseModel):
+    user_id: str
+    username: str
+    role: RoleName
+
+
+class ZoneIn(BaseModel):
+    name: str = Name
+    description: str = ""
+
+
+class ZoneOut(OrmModel):
+    id: str
+    name: str
+    description: str
+
+
+class GitServerIn(BaseModel):
+    name: str = Name
+    provider: Literal["gitlab", "generic"]
+    http_url: str | None = None
+    ssh_url: str | None = None
+    zone_id: str
+    ca_bundle: str | None = None
+    ssh_known_hosts: str | None = None
+    default_access: Access = "hidden"
+
+
+class GitServerOut(OrmModel):
+    id: str
+    name: str
+    provider: str
+    http_url: str | None
+    ssh_url: str | None
+    zone_id: str
+    default_access: str
+
+
+class WorkerIn(BaseModel):
+    name: str = Name
+    zone_ids: list[str] = []
+    max_concurrency: int = Field(default=4, ge=1, le=64)
+
+
+class WorkerOut(OrmModel):
+    id: str
+    name: str
+    zones: list[str]
+    all_zones: bool
+    builtin: bool
+    max_concurrency: int
+    status: str
+    tls_verify: str | None
+    last_seen_at: datetime | None
+    version: str | None
+
+
+class WorkerCreatedOut(BaseModel):
+    worker: WorkerOut
+    token: str
+
+
+# ---- credentials ----------------------------------------------------------
+
+
+class CredentialIn(BaseModel):
+    name: str = Name
+    git_server_id: str
+    kind: Literal["token", "basic", "ssh_key"] = "token"
+    username: str = ""
+    secret: str = Field(min_length=1, max_length=20000)
+    expires_at: datetime | None = None
+
+
+class CredentialUpdate(BaseModel):
+    name: str | None = Field(default=None, min_length=1, max_length=100)
+    username: str | None = None
+    secret: str | None = Field(default=None, min_length=1, max_length=20000)
+    expires_at: datetime | None = None
+
+
+class CredentialOut(OrmModel):
+    """Never carries the secret (REQ-SRV-03)."""
+
+    id: str
+    name: str
+    git_server_id: str
+    kind: str
+    username: str
+    status: str
+    last_checked_at: datetime | None
+    last_error: str | None
+    expires_at: datetime | None
+    created_at: datetime
+
+
+# ---- jobs -----------------------------------------------------------------
+
+
+class RemoteIn(BaseModel):
+    id: str | None = None
+    name: str = Name
+    role: Literal["source", "target"]
+    git_server_id: str
+    repo_path: str = Field(min_length=1, max_length=500)
+    credential_id: str
+    enabled: bool = True
+
+
+class RemoteOut(OrmModel):
+    id: str
+    name: str
+    role: str
+    git_server_id: str
+    repo_path: str
+    credential_id: str
+    enabled: bool
+
+
+class RuleIn(BaseModel):
+    id: str | None = None
+    source_pattern: str
+    target_pattern: str | None = None
+    excludes: list[str] = []
+    non_ff: NonFastForward = NonFastForward.REJECT
+    prune: bool = False
+    targets: list[str] | None = Field(default=None, description="target remote names")
+
+
+class RuleOut(BaseModel):
+    id: str
+    position: int
+    source_pattern: str
+    target_pattern: str
+    excludes: list[str]
+    non_ff: NonFastForward
+    prune: bool
+    targets: list[str] | None
+    target_remote_ids: list[str] | None
+
+
+class JobIn(BaseModel):
+    name: str = Field(min_length=1, max_length=200)
+    mode: Literal["mapping", "mirror"] = "mapping"
+    mirror_namespaces: list[str] | None = None
+    enabled: bool = True
+    timeout_seconds: int = Field(default=1800, ge=30, le=86400)
+    remotes: list[RemoteIn]
+    rules: list[RuleIn] = []
+
+
+class JobOut(BaseModel):
+    id: str
+    name: str
+    version: int
+    mode: str
+    mirror_namespaces: list[str]
+    enabled: bool
+    timeout_seconds: int
+    health: str
+    current_revision: int | None
+    remotes: list[RemoteOut]
+    rules: list[RuleOut]
+    created_at: datetime
+    updated_at: datetime
+
+
+class JobSaveOut(BaseModel):
+    job: JobOut
+    revision_created: bool
+
+
+class RevisionOut(BaseModel):
+    number: int
+    content_hash: str
+    created_by: str | None
+    created_at: datetime
+
+
+class RevisionDetailOut(RevisionOut):
+    snapshot: dict[str, Any]
+
+
+# ---- runs -----------------------------------------------------------------
+
+
+class SyncIn(BaseModel):
+    refs: list[str] | None = Field(default=None, min_length=1, max_length=1000)
+
+
+class BatchSyncIn(SyncIn):
+    job_ids: list[str] = Field(min_length=1, max_length=200)
+
+
+class SyncOut(BaseModel):
+    run_id: str
+    merged: bool
+
+
+class BatchSyncOut(BaseModel):
+    runs: list[SyncOut]
+
+
+class TriggerOut(OrmModel):
+    type: str
+    actor_user_id: str | None
+    refs: list[str] | None
+    detail: str
+    created_at: datetime
+
+
+class RunOut(OrmModel):
+    id: str
+    job_id: str
+    status: str
+    dry_run: bool
+    scope: list[str] | None
+    config_revision: int | None = None
+    worker_id: str | None
+    created_at: datetime
+    started_at: datetime | None
+    finished_at: datetime | None
+    error_code: str | None
+    error_message: str | None
+    has_changes: bool
+    cancel_requested: bool
+
+
+class RunDetailOut(RunOut):
+    triggers: list[TriggerOut]
+
+
+class RefResultOut(OrmModel):
+    target_remote_id: str
+    rule_key: str
+    source_ref: str
+    source_sha: str | None
+    target_ref: str
+    old_sha: str | None
+    new_sha: str | None
+    action: str
+    status: str
+    reason_code: str | None
+    message: str
+    scanned_at: datetime
+
+
+class RefStateOut(OrmModel):
+    target_remote_id: str
+    target_ref: str
+    rule_key: str
+    source_ref: str
+    source_sha: str | None
+    target_sha: str | None
+    action: str
+    status: str
+    reason_code: str | None
+    scanned_at: datetime
+    last_run_id: str
+    changed_at: datetime | None
+
+
+class ChangeOut(RefResultOut):
+    run_id: str
+    job_id: str
+    finished_at: datetime | None
