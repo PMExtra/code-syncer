@@ -22,4 +22,60 @@ Code Syncer 是一个自托管的 Git 同步中继平台。它运行在能够同
 ## 当前状态
 
 项目已经重启（见 [ADR-0001](./docs/adr/0001-restart-and-doc-structure.md)），第一版归档在
-`archive/v1` 分支。目前处于需求与设计阶段。下一步是 M1 纵向切片。
+`archive/v1` 分支。正在实现 M1 纵向切片：一体化部署、本地登录、HTTPS Token 凭据、
+映射规则、手动触发、配置版本与 Ref 结果，以及最小 REST API。
+
+## 开发
+
+需要 Python ≥ 3.12、[uv](https://docs.astral.sh/uv/) 与 `git` ≥ 2.30。
+
+```sh
+uv sync
+uv run pytest
+uv run ruff check src tests && uv run mypy
+```
+
+数据库相关测试默认使用 SQLite。设置 `TEST_DATABASE_URL` 后改用 PostgreSQL，
+每个测试会在该实例上新建并删除一个独立数据库：
+
+```sh
+docker run -d --name code-syncer-pg -e POSTGRES_USER=test -e POSTGRES_PASSWORD=test \
+  -p 127.0.0.1:55432:5432 postgres:17-alpine
+TEST_DATABASE_URL=postgresql+psycopg://test:test@127.0.0.1:55432/postgres uv run pytest
+```
+
+一体化启动（主密钥为 32 字节随机数的 base64）：
+
+```sh
+export CODE_SYNCER_MASTER_KEY="$(head -c 32 /dev/urandom | base64)"
+uv run code-syncer all-in-one --data-dir ./data --port 8080
+```
+
+首次启动会在标准输出打印初始管理员密码，首次登录后需要修改。
+
+### 配置
+
+全部配置都可以写在 YAML 文件中，用 `--config` 或 `CODE_SYNCER_CONFIG` 指定；
+每一项也可以用环境变量设置，变量名由路径推导：加 `CODE_SYNCER_` 前缀、
+层级之间用 `__` 连接、全部大写。优先级为命令行参数 > 环境变量 > 配置文件 > 默认值。
+完整列表见 [设计 §17](./docs/design.md)。
+
+```yaml
+data_dir: /var/lib/code-syncer
+master_key_file: /run/secrets/master.key   # CODE_SYNCER_MASTER_KEY_FILE
+server:
+  host: 0.0.0.0
+  url: https://sync.example.com            # CODE_SYNCER_SERVER__URL
+  trusted_proxies: [10.0.0.0/8]            # CODE_SYNCER_SERVER__TRUSTED_PROXIES=10.0.0.0/8
+  tls:
+    cert: /etc/code-syncer/tls.pem         # CODE_SYNCER_SERVER__TLS__CERT
+    key: /etc/code-syncer/tls.key
+worker:                                    # 独立 Worker 使用
+  server_url: https://sync.example.com
+  token_file: /run/secrets/worker.token    # CODE_SYNCER_WORKER__TOKEN_FILE
+  tls:
+    ca_file: /etc/code-syncer/ca.pem
+```
+
+独立 Worker 必须通过 HTTPS 连接 Server（回环地址除外）。`worker.tls.verify: none`
+只用于抓包调试，还需配置 `worker.tls.insecure_ack: credentials-can-be-intercepted`。

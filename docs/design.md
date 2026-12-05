@@ -10,10 +10,13 @@
    主动推送 Webhook 的 Git 服务器以及通知渠道通信。
 2. **Worker 只发起出站连接。** Worker 主动向 Server 领取工作，不监听端口。
 3. **正确性不依赖本地缓存。** Worker 的本地仓库只是加速用的缓存，可以随时删除。
-4. **每个 ref 独立成败。** 计划、推送、审计都以 "目标端点 + 目标 ref" 为最小单元。
+4. **每个 ref 独立成败。** 计划、推送、审计都以 "目标仓库 + 目标 ref" 为最小单元。
 5. **团队隔离在数据访问层强制执行**，而不是靠接口层逐个判断。
 6. **策略在保存与执行时双重校验。** 访问级别与流向策略收紧后，已保存的配置
    不能绕过新策略。
+7. **按规模设计。** 单仓库数千 ref、平台上千作业是常态（`REQ-NFR-03`）。
+   对 ref 的处理要批量进行，避免每个 ref 一个 Git 子进程或一次数据库往返；
+   列表接口一律分页。见第 16.3 节。
 
 ## 2. 部署拓扑
 
@@ -92,7 +95,7 @@ flowchart LR
 ### 2.3 多个外部区域
 
 当存在多个外部区域且分别由不同中继机打通时，用网络区域（Zone）表达可达性。
-每个 Worker 声明自己能访问的区域，运行只会分配给覆盖其全部端点区域的 Worker
+每个 Worker 声明自己能访问的区域，运行只会分配给覆盖其全部远程仓库所在区域的 Worker
 （`REQ-EXE-04`）。代码能否在两个区域之间流动，由流向策略单独决定（第 5.3 节），
 与 Worker 的可达性无关。
 
@@ -124,7 +127,7 @@ flowchart LR
 | --- | --- | --- | --- | --- |
 | 浏览器 | Server | HTTPS | 必需 | Web 界面与 API |
 | Worker | Server | HTTPS | 必需 | 领取工作、心跳、上报结果 |
-| Worker | 内部 Git 服务 | HTTPS / SSH | 必需 | fetch / push / 平台 API |
+| Worker | 内部 Git 服务 | HTTPS / SSH（HTTP 见 `ADR-0013`） | 必需 | fetch / push / 平台 API |
 | Worker | 外部 Git 服务 | HTTPS / SSH | 必需 | 经第二网卡或出站白名单 |
 | 内部 GitLab | Server | HTTPS | 可选 | Webhook 触发 |
 | 外部 GitLab | Server | HTTPS | 不支持（默认） | 外部区域不入站；外部源依赖轮询 |
@@ -187,9 +190,9 @@ erDiagram
   TEAM ||--o{ CREDENTIAL : owns
   GIT_SERVER ||--o{ CREDENTIAL : "authenticates to"
   TEAM ||--o{ SYNC_JOB : owns
-  SYNC_JOB ||--|{ JOB_ENDPOINT : has
-  GIT_SERVER ||--o{ JOB_ENDPOINT : hosts
-  CREDENTIAL ||--o{ JOB_ENDPOINT : uses
+  SYNC_JOB ||--|{ JOB_REMOTE : has
+  GIT_SERVER ||--o{ JOB_REMOTE : hosts
+  CREDENTIAL ||--o{ JOB_REMOTE : uses
   SYNC_JOB ||--o{ SYNC_RULE : has
   SYNC_JOB ||--|{ JOB_CONFIG_REVISION : versions
   SYNC_JOB ||--o| WEBHOOK : has
@@ -216,7 +219,7 @@ erDiagram
 | `ZoneFlowPolicy` | `source_zone_id`, `target_zone_id`, `policy` | `policy ∈ allow / deny`（P1 增加 `approval`） |
 | `GitServer` | `name`, `provider`, `http_url`, `ssh_url`, `zone_id`, `ca_bundle`, `ssh_known_hosts`, `default_access` | `provider ∈ gitlab / generic` |
 | `GitServerTeamAccess` | `git_server_id`, `team_id`, `access` | 覆盖默认访问级别 |
-| `Worker` | `name`, `zones[]`, `max_concurrency`, `status`, `token_hash`, `last_seen_at`, `version`, `protocol_version` | `status ∈ active / paused / disabled` |
+| `Worker` | `name`, `zones[]`, `all_zones`, `builtin`, `max_concurrency`, `status`, `token_hash`, `tls_verify`, `last_seen_at`, `version`, `protocol_version` | `status ∈ active / paused / disabled` |
 
 访问级别 `access ∈ hidden / visible / read / write`（`REQ-SRV-04`）。
 
@@ -226,14 +229,15 @@ erDiagram
 | --- | --- | --- |
 | `Credential` | `team_id`, `git_server_id`, `name`, `kind`, `username`, `secret_ciphertext`, `key_version`, `status`, `last_checked_at`, `last_error` | `kind ∈ token / basic / ssh_key`；`status ∈ valid / invalid / unknown` |
 | （续）到期与轮转 | `expires_at?`, `expiry_reminder_enabled`, `reminder_days`, `rotation_enabled`, `rotation_threshold_days`, `rotation_period_days`, `rotation_state`, `last_rotated_at`, `next_rotation_at?` | 见第 11 节 |
-| `SyncJob` | `team_id`, `name`, `mode`, `mirror_namespaces[]`, `enabled`, `poll_interval`, `reconcile_interval`, `timeout`, `source_fingerprint`, `next_probe_at`, `health`, `retry_attempt`, `current_revision_id` | `mode ∈ mirror / mapping`；`health ∈ healthy / failing` |
-| `JobEndpoint` | `job_id`, `role`, `name`, `git_server_id`, `repo_path`, `credential_id`, `enabled` | `role ∈ source / target` |
-| `SyncRule` | `job_id`, `position`, `source_pattern`, `target_pattern`, `excludes[]`, `non_ff`, `prune`, `target_endpoint_ids[]` | 仅映射模式使用；`id` 在编辑中保持不变 |
+| `SyncJob` | `team_id`, `name`, `version`, `mode`, `mirror_namespaces[]`, `enabled`, `poll_interval`, `reconcile_interval`, `timeout`, `source_fingerprint`, `next_probe_at`, `health`, `retry_attempt`, `current_revision_id` | `mode ∈ mirror / mapping`；`health ∈ healthy / failing` |
+| `JobRemote` | `job_id`, `role`, `name`, `git_server_id`, `repo_path`, `credential_id`, `enabled` | `role ∈ source / target` |
+| `SyncRule` | `job_id`, `position`, `source_pattern`, `target_pattern`, `excludes[]`, `non_ff`, `prune`, `target_remote_ids[]` | 仅映射模式使用；`id` 在编辑中保持不变 |
 | `JobConfigRevision` | `job_id`, `number`, `content_hash`, `snapshot`, `created_by`, `created_at` | 不可变；见第 14.1 节 |
 | `Webhook` | `job_id`, `public_id`, `secret_hash`, `enabled` | `public_id` 为随机不可猜测值 |
 | `Run` | `job_id`, `team_id`, `config_revision_id`, `dry_run`, `status`, `scope`, `worker_id`, `lease_token`, `lease_expires_at`, `not_before`, `preferred_worker_id`, `started_at`, `finished_at`, `error_code`, `error_message`, `has_changes`, `log_path`, `log_size`, `log_truncated` | 见第 9 节 |
 | `RunTrigger` | `run_id`, `type`, `actor_user_id`, `refs[]`, `detail`, `created_at` | `type ∈ manual / poll / webhook / reconcile / retry` |
-| `RefResult` | `run_id`, `target_endpoint_id`, `rule_key`, `source_ref`, `source_sha`, `target_ref`, `old_sha`, `new_sha`, `action`, `status`, `reason_code`, `message` | 见第 8.4 节 |
+| `RefResult` | `run_id`, `target_remote_id`, `rule_key`, `source_ref`, `source_sha`, `target_ref`, `old_sha`, `new_sha`, `action`, `status`, `reason_code`, `message`, `scanned_at` | 历史记录，每次运行每个 ref 一行，含 `noop`；见第 8.4、14.3 节 |
+| `RefState` | `job_id`, `target_remote_id`, `target_ref`, `rule_key`, `source_ref`, `source_sha`, `target_sha`, `action`, `status`, `reason_code`, `scanned_at`, `last_run_id`, `changed_at` | 每个目标 ref 的最新状态，`(target_remote_id, target_ref)` 唯一；`status` 比 Ref 结果多一个 `invalid`；见第 14.4 节 |
 | `NotifyChannel` | `team_id`, `kind`, `config_ciphertext`, `enabled` | `kind ∈ webhook / wecom / dingtalk / feishu / email` |
 | `NotifySubscription` | `channel_id`, `job_id?`, `events[]` | `job_id` 为空表示全团队 |
 | `NotifyState` | `team_id?`, `subject_type`, `subject_id`, `event`, `fingerprint`, `last_sent_at`, `suppressed_count` | 故障类事件的静默状态，见第 13 节 |
@@ -241,16 +245,16 @@ erDiagram
 
 ### 4.3 关键约束
 
-- 作业 MUST 有且仅有一个启用的 `source` 端点，至少一个 `target` 端点。
-- 端点的 `credential.team_id` MUST 等于作业的 `team_id`，
-  `credential.git_server_id` MUST 等于端点的 `git_server_id`。
-- 端点与凭据所用 Git 服务器的有效访问级别 MUST 满足第 5.3 节的要求。
+- 作业 MUST 有且仅有一个启用的源仓库（`source`），至少一个目标仓库（`target`）。
+- 远程仓库的 `credential.team_id` MUST 等于作业的 `team_id`，
+  `credential.git_server_id` MUST 等于远程仓库的 `git_server_id`。
+- 远程仓库与凭据所用 Git 服务器的有效访问级别 MUST 满足第 5.3 节的要求。
 - 同一作业中 `(git_server_id, repo_path)` MUST 唯一，从而保证源不会是目标
   （`REQ-JOB-02`）。
 - 每个作业最多一个 `queued` 状态的普通运行、一个 `running` 状态的运行，
   由数据库部分唯一索引保证。试运行单独计数，最多一个排队中。
 - 唯一性约束只作用于 `deleted_at IS NULL` 的记录，因此已删除实体的名称可以复用。
-- 删除约束：被启用中作业引用的凭据、仍有凭据或端点的 Git 服务器、
+- 删除约束：被启用中作业引用的凭据、仍有凭据或远程仓库的 Git 服务器、
   仍有 Git 服务器或 Worker 的网络区域，都 MUST NOT 被删除（`422`）。
   删除作业时取消其排队中的运行，执行中的运行照常完成；删除团队时停用其全部作业。
 - 变更历史（`REQ-AUD-03`）是 `RefResult` 中
@@ -302,7 +306,7 @@ erDiagram
 流向判定：源区域与目标区域相同且未配置策略时为 `allow`；跨区域且未配置时为
 `deny`；否则取 `ZoneFlowPolicy.policy`。
 
-作业中每一对"源端点 → 目标端点"必须同时满足：
+作业中每一对"源仓库 → 目标仓库"必须同时满足：
 
 ```text
 access(team, target.server) = write
@@ -311,7 +315,7 @@ AND flow(source.server.zone, target.server.zone) = allow
 
 两个判定函数都放在 `core` 中，并在两个时点执行：
 
-1. **保存作业时**：不满足则返回 `422`，指明是哪一对端点、哪一条不满足。
+1. **保存作业时**：不满足则返回 `422`，指明是哪一对远程仓库、哪一条不满足。
 2. **领取运行时**：Server 对运行所用的配置版本重新求值。不满足的运行直接结束为
    `failed`，错误码 `POLICY_DENIED`（不可重试），不会下发给 Worker。
 
@@ -390,9 +394,9 @@ class PlatformApi(Protocol):
 
 1. 按 `position` 依次求值规则；同一源 ref 可以被多条规则命中（例如同时映射到两个
    命名空间）。
-2. 每条规则对其适用的每个目标端点生成 `(target_endpoint, target_ref) → source_ref`
+2. 每条规则对其适用的每个目标仓库生成 `(target_remote, target_ref) → source_ref`
    映射，并记录产出它的规则 `rule_key`。
-3. 同一 `(target_endpoint, target_ref)` 被多个不同源 ref 命中时，这些项全部
+3. 同一 `(target_remote, target_ref)` 被多个不同源 ref 命中时，这些项全部
    标记为 `REF_COLLISION` 失败（`REQ-RULE-02`）。
 4. 保存规则时对字面量规则做静态冲突检查；含通配符的冲突在执行时判定。
 
@@ -400,7 +404,7 @@ class PlatformApi(Protocol):
 
 ### 7.3 删除传播
 
-对开启 `prune` 的规则 R 与其适用的目标端点 E，目标端 ref `t` 被删除，当且仅当：
+对开启 `prune` 的规则 R 与其适用的目标仓库 E，目标端 ref `t` 被删除，当且仅当：
 
 1. `t` 落在 R 的目标模式范围内；
 2. 本次计划中，E 上没有任何规则（不限于 R）产出 `t`；
@@ -433,7 +437,7 @@ sequenceDiagram
   participant Tgt as 目标仓库
   W->>S: claim
   S->>S: 对配置版本重新求值策略
-  S-->>W: 运行规格（配置版本、端点、规则、范围、本次凭据、租约）
+  S-->>W: 运行规格（配置版本、远程仓库、规则、范围、本次凭据、租约）
   W->>Src: ls-remote
   W->>Tgt: ls-remote（每个目标）
   W->>W: 计算同步计划
@@ -449,7 +453,7 @@ sequenceDiagram
 ### 8.2 计划计算
 
 1. 读取源端 ref 列表，并按运行范围（全量或指定 ref）过滤。
-2. 按第 7.2 节生成期望映射：`(目标端点, 目标 ref) → (源 sha, rule_key)`。
+2. 按第 7.2 节生成期望映射：`(目标仓库, 目标 ref) → (源 sha, rule_key)`。
 3. 按第 7.3 节生成删除项。在指定 ref 范围内运行时，只对反推源 ref 名
    落在范围内的目标 ref 生成删除项。
 4. 将期望值与目标端当前值比较，相等的记为 `noop`。
@@ -458,6 +462,10 @@ sequenceDiagram
 ### 8.3 快进判定
 
 - 将需要的源 ref fetch 到本地缓存的私有命名空间 `refs/code-syncer/source/*`。
+  fetch 之前先删除该命名空间中源端已不存在的 ref，避免缓存无限增长，
+  也避免旧 ref 与新 ref 的目录/文件冲突（如 `release` 与 `release/1.0`）。
+- 源 ref 在读取列表之后、fetch 之前被删除时，重新读取源端列表并继续，
+  不让一个消失的 ref 使整个运行失败；连续多次仍如此时，以可重试的错误结束。
 - 目标旧 sha 不在本地对象库中时，它一定不属于源端历史，直接判定为非快进，
   无需 fetch 目标端。
 - 否则使用 `git merge-base --is-ancestor <old> <new>` 判定。
@@ -467,12 +475,14 @@ sequenceDiagram
 
 ### 8.4 推送
 
-- 每个目标端点执行一次 `git push --porcelain`（ref 过多时分批），
+- 每个目标仓库执行一次 `git push --porcelain`（ref 过多时分批），
   **不使用** `--atomic`，以保证逐 ref 独立成败（`REQ-EXE-01`）。
 - 每个更新或删除的 ref 都带 `--force-with-lease=<ref>:<计划时观察到的旧值>`，
   创建时期望值为空。目标端在计划后被改动时，推送被拒绝，
   记为可重试的 `TARGET_CHANGED`（`REQ-EXE-02`）。
 - 解析 porcelain 输出，得到每个 ref 的结果。
+- ref 名不是合法 UTF-8 时，以转义形式（`\xNN`）记录，不 fetch 也不推送，
+  该 ref 单独记为 `INVALID_REF_NAME`，不影响其他 ref（`REQ-EXE-01`）。
 
 `RefResult` 枚举：
 
@@ -511,22 +521,26 @@ sequenceDiagram
 - `HOME` 指向临时目录，设置 `GIT_CONFIG_NOSYSTEM=1`、`GIT_TERMINAL_PROMPT=0`，
   不读取宿主机上的凭据助手与全局配置。
 - `protocol.allow=never`，只对 `https` 与 `ssh` 设为 `always`；
+  访问以 `http://` 登记的远程仓库时额外允许 `http`（`ADR-0013`），
+  并在执行日志中记录明文传输警告；
   禁止 `file`、`ext` 等协议。
 - `core.hooksPath` 指向空目录；`fetch.fsckObjects=true`，防止畸形对象进入内部区域。
 - HTTPS 认证通过 `GIT_ASKPASS` 提供，token 不出现在 URL、命令行参数或日志中。
 - SSH 认证使用临时私钥文件（权限 `0600`），配合
   `StrictHostKeyChecking=yes` 与 Git 服务器配置的 `known_hosts`；
   运行结束后删除私钥文件。
-- TLS 使用 Git 服务器配置的 CA 证书，始终开启证书校验。
+- HTTPS 使用 Git 服务器配置的 CA 证书，始终开启证书校验。
 - 设置低速检测（`http.lowSpeedLimit` / `http.lowSpeedTime`）、
   SSH `ConnectTimeout` 与 `ServerAliveInterval`，并由 Worker 强制执行运行总超时。
 - 代理相关环境变量保持进程默认行为，暂不做特殊处理（见第 16.2 节）。
+  它们只用于访问 Git 服务器：Worker 连接本机上的 Server 时不使用代理。
 
 ### 8.8 错误码
 
 | 错误码 | 含义 | 可重试 |
 | --- | --- | --- |
-| `AUTH_FAILED` | 凭据无效或权限不足 | 否 |
+| `AUTH_FAILED` | 凭据无效（HTTP 401、认证失败、SSH 密钥被拒） | 否 |
+| `ACCESS_DENIED` | 请求被拒绝（HTTP 403），凭据本身未必无效 | 否 |
 | `REPO_NOT_FOUND` | 仓库不存在或不可见 | 否 |
 | `HOST_KEY_MISMATCH` / `TLS_ERROR` | 主机身份校验失败 | 否 |
 | `NETWORK_ERROR` | 连接失败、中断 | 是 |
@@ -535,11 +549,26 @@ sequenceDiagram
 | `TARGET_CHANGED` | 租约校验失败，目标端被并发修改 | 是 |
 | `PUSH_REJECTED` | 被目标端保护分支或 hook 拒绝 | 否 |
 | `LFS_ERROR` | LFS 对象获取或上传失败 | 是 |
-| `REF_COLLISION` / `INVALID_REF_NAME` | 规则映射错误 | 否 |
+| `REF_COLLISION` / `INVALID_REF_NAME` | 规则映射错误，或 ref 名无法处理 | 否 |
 | `POLICY_DENIED` | 访问级别或流向策略不允许 | 否 |
 | `LEASE_EXPIRED` | Worker 失联导致租约过期 | 是 |
 | `CANCELED` | 用户取消 | 否 |
 | `INTERNAL_ERROR` | 平台内部错误 | 否 |
+| `UNKNOWN_ERROR` | 未能识别的 Git 错误 | 一次，见下 |
+
+Git 报错按错误信息归类，只识别少量确定的报错（每个模式有名称，`ADR-0018`）：
+
+- 归类前去掉报错中回显的远程地址与引号内容，仓库名或主机名中的字样
+  （如 `openssl`、`timeout`）不参与判断。
+- Git 服务器明确给出的答复（认证失败、仓库不存在、主机密钥不符）优先于随后的
+  连接中断。
+- 其余一律记为 `UNKNOWN_ERROR`，不做猜测：猜错的代价是把有效凭据标记为失效，
+  或对持久故障反复重试。未知错误在本轮故障尚未自动重试过时重试一次
+  （与其他错误共用作业的重试计数），报错原文保留在运行记录中。
+- 命中的模式名称写入执行日志。新的模式 SHOULD 依据实际出现过的报错添加。
+
+`ACCESS_DENIED` 不改变凭据状态：权限不足、仓库已归档、来源地址被封禁等情况
+都会返回 403，无法据此断定凭据无效。
 
 运行出现 `AUTH_FAILED` 时，将对应凭据标记为 `invalid` 并产生凭据失效事件
 （`REQ-SRV-03`）；凭据处于轮转流程中时除外（第 11.3 节）。
@@ -560,7 +589,7 @@ stateDiagram-v2
   running --> succeeded
   running --> partial
   running --> failed: 含租约过期
-  running --> canceled: 取消
+  running --> canceled: 取消（含取消后租约过期）
   succeeded --> [*]
   partial --> [*]
   failed --> [*]
@@ -579,18 +608,20 @@ stateDiagram-v2
    ref 范围；追加一条 `RunTrigger`。
 3. 否则新建 `queued` 运行。
 
-正在执行的运行不参与合并。因此一个作业最多同时存在一个执行中和一个排队中的运行。
+正在执行的运行不参与合并。合并前先锁定排队运行，
+使它不会在合并的同时被领取，并发的多个触发也不会互相覆盖范围。因此一个作业最多同时存在一个执行中和一个排队中的运行。
 试运行不与普通运行合并，但同样遵守作业级串行。
 
 ### 9.3 领取与租约
 
 - Worker 调用 `claim`，并在请求中声明可接受的数量。
-- Server 在一个事务中选出满足以下条件的运行：
+- Server 选出满足以下条件的运行，逐个领取并提交（同一时刻只持有一个作业的行锁）：
   - `queued`、`not_before <= now`、同作业没有 `running` 运行；
-  - Worker 的 `zones` 覆盖作业所有端点的区域，Worker 剩余容量足够；
+  - Worker 的 `zones` 覆盖作业所有远程仓库所在的区域，Worker 剩余容量足够；
   - 作业使用的凭据都不处于轮转锁定中（第 11.3 节）；
   - （P1）团队执行中的运行数未达到 `max_concurrent_runs`；
-  - 按 `created_at` 排序。
+  - 按 `created_at` 排序；队列前部当前 Worker 不能领取的运行（例如区域不匹配）
+    不妨碍它领取后面的运行。
 - 选中后对配置版本重新求值策略（第 5.3 节），不通过的运行结束为 `POLICY_DENIED`。
 - **亲和**：`preferred_worker_id` 指向其他在线 Worker 的运行，只有在等待超过
   亲和窗口（默认 30 秒）后，当前 Worker 才能领取。
@@ -598,9 +629,20 @@ stateDiagram-v2
   并生成不可预测的 `lease_token` 和 `lease_expires_at`（默认 90 秒）。
 - Worker 每 30 秒续租；续租、上报日志、上报结果都 MUST 携带 `lease_token`。
   令牌不匹配时返回 `409`，Worker 应立即放弃该运行。
+- 校验租约、回收过期租约、取消运行都先锁定该运行再读取并决定，
+  使它们不会基于同一个旧状态各自写入（例如结果上报与租约回收同时发生）。
+- 执行结束后，Worker 继续续租并重试上报结果，直到 Server 确认或租约失效，
+  避免推送已经完成而结果丢失（`REQ-AUD-03`）；日志上报失败不阻止结果上报。
+  重试有时间上限（5 分钟），被取消的运行同样重试到上限；之后 Worker 不再续租，
+  由租约过期结束该运行，避免 Server 一直拒收结果时运行永远停在 `running`。
+  续租连续失败超过一个租约时长时，Worker 视为租约已失效并放弃该运行。
 - 后台循环发现租约过期后，将运行置为 `failed`（`LEASE_EXPIRED`），并进入重试流程。
-- 取消执行中的运行时，Server 在下一次续租响应中通知 Worker，
-  由 Worker 终止 Git 进程后上报 `canceled`。
+- 取消执行中的运行时，Server 只记录取消请求，运行仍为 `running`，
+  并在下一次续租响应中通知 Worker。最终状态取决于之后发生的事情：
+  - Worker 终止 Git 进程后上报，运行为 `canceled`；
+  - Worker 在得知取消之前已经执行完，按实际结果结束；
+  - 租约过期（Worker 失联，或结果始终未能上报），运行为 `canceled`，不重试：
+    重试会把用户取消的同步重新执行一遍。
 
 ### 9.4 重试与健康状态
 
@@ -616,12 +658,14 @@ stateDiagram-v2
 | 结果 | `health` | `retry_attempt` 与重试 |
 | --- | --- | --- |
 | `succeeded` | 若为 `failing` 则置为 `healthy` 并产生恢复事件 | 清零 |
-| `partial` / `failed`，含可重试失败，且未达上限（默认 3） | 置为 `failing` | 加 1，创建 `retry` 触发，`not_before = now + 10s × 2^(n-1)` |
+| `partial` / `failed`，含可重试失败，且未达上限（默认 3；`UNKNOWN_ERROR` 仅在尚未重试过时） | 置为 `failing` | 加 1，创建 `retry` 触发，`not_before = now + 10s × 2^(n-1)` |
 | `partial` / `failed`，其他情况 | 置为 `failing` | 不变，不重试 |
 | `canceled` | 不变 | 不变 |
 
 重试范围：运行级错误（例如无法连接源端、`LEASE_EXPIRED`）重试全量；否则只包含
 可重试失败项的源 ref 名（删除项使用第 7.3 节反推出的源 ref 名）。
+某个目标仓库无法列出 ref 时，失败不属于任何具体的 ref：Worker 为该目标额外上报
+一条不带 ref 名的失败结果，重试按原运行的范围进行。
 
 ### 9.5 轮询探测
 
@@ -647,7 +691,13 @@ stateDiagram-v2
   （256 位随机数，只保存摘要）。
 - Worker 使用 `Authorization: Bearer <token>` 调用所有 `/worker/v1/*` 接口。
   Token 可以轮换，Worker 可以暂停或停用。
-- 跨主机部署时 MUST 使用 HTTPS；可选配置 Server 证书固定。
+- 跨主机部署时 MUST 使用 HTTPS，证书校验模式见第 12.3 节。
+- **内置 Worker**：`all-in-one` 启动时确保存在一个名为 `builtin` 的 Worker，
+  它覆盖全部网络区域（`all_zones = true`），只能由 `all-in-one` 使用。
+  每次启动都在内存中生成新的 Token，只把摘要写入数据库，不落盘；
+  Server 与内置 Worker 仍通过本机地址上的 Worker 协议通信：监听通配地址时
+  使用回环地址，监听某个具体地址时使用该地址。
+  平台管理员可以暂停或停用内置 Worker，但不能为它签发 Token。
 
 ### 10.2 版本兼容
 
@@ -677,7 +727,7 @@ stateDiagram-v2
 `claim` 返回的运行规格自包含，Worker 不需要再查询其他配置：
 
 - 配置版本号；
-- 端点：URL、Provider 类型、CA 证书、`known_hosts`；
+- 远程仓库：URL、Provider 类型、CA 证书、`known_hosts`；
 - **本次运行所需的凭据明文**；
 - 生效规则（镜像模式已展开为隐式规则，每条带 `rule_key`）与运行范围；
 - 是否试运行、超时与租约参数。
@@ -774,7 +824,9 @@ stateDiagram-v2
 - **脱敏**：日志写出前统一经过脱敏过滤（URL 中的用户信息、已知 token 与密码值、
   私钥块），Worker 上报日志前也执行同样的过滤。
 - **用户认证**：密码使用 Argon2id 存储；会话使用 `HttpOnly`、`SameSite=Lax`
-  Cookie，并配合 CSRF 防护；登录失败有频率限制。
+  Cookie，经 HTTPS 访问时带 `Secure`，并配合 CSRF 防护；登录失败有频率限制。
+  失败记录的数量有上限，记满时拒绝无法记录的账号登录，
+  而不是淘汰仍在计数的记录：淘汰会让攻击者通过轮换用户名无限尝试。
 - **初始管理员**：Server 启动时，若不存在启用状态的平台管理员，创建用户名为
   `admin`（已被占用时追加随机后缀）的管理员，生成随机密码并打印到标准输出，
   设置 `must_change_password`，写入操作审计。`must_change_password` 为真时，
@@ -785,6 +837,92 @@ stateDiagram-v2
   使用常量时间比较校验 secret；按来源限流。
 - **出站最小化**：防火墙只放行中继机到已登记 Git 主机的 443/22 端口。
   Server 不需要任何出站访问 Git 服务器的权限（通知渠道除外）。
+
+### 12.1 访问地址与反向代理
+
+（`REQ-NET-01`、`REQ-NET-02`、`ADR-0014`）
+
+Server 的网络相关配置（配置方式见第 17 节）：
+
+| 配置项 | 默认值 | 说明 |
+| --- | --- | --- |
+| `server.url` | 空 | 对外访问地址（即 `SERVER_URL`），如 `https://sync.example.com`；只含协议、主机与端口，不含路径 |
+| `server.trusted_proxies` | `[127.0.0.1, ::1]` | 受信任代理的 IP 或网段；`[]` 表示不信任任何代理 |
+| `server.tls.cert` / `server.tls.key` | 空 | 原生 TLS 的证书链与私钥文件，必须同时配置 |
+| `server.hsts_max_age` | `2592000`（30 天） | HSTS 有效期（秒），`0` 表示不发送 |
+
+请求处理顺序：
+
+1. **还原原始请求**：直接对端属于受信任代理时，才读取转发请求头，
+   优先 `Forwarded`，其次 `X-Forwarded-For` / `-Proto` / `-Host`。
+   从右向左跳过受信任代理的地址，第一个不受信任的地址即客户端地址，
+   协议与主机取同一跳的值。不受信任的对端发来的转发请求头一律忽略。
+2. **规范化重定向**：配置了 `SERVER_URL` 时，还原后的协议或主机（含端口）
+   与之不一致，则以 `308` 重定向到 `SERVER_URL` 下的同一路径与查询参数。
+   `/worker/v1/*`、`/healthz`、`/hooks/*` 豁免：Worker 地址是显式配置的，
+   健康检查通常使用内部地址，Webhook 发送方一般不跟随重定向。
+3. **HSTS 与 Cookie**：还原后的协议为 HTTPS 时，响应带
+   `Strict-Transport-Security`，会话 Cookie 带 `Secure`。
+
+启动检查：
+
+- 原生 TLS 已启用而 `SERVER_URL` 为 `http://`：配置错误，拒绝启动
+  （所有请求都会被重定向到明文地址）。
+- `SERVER_URL` 为 `https://`、未启用原生 TLS 且不信任任何代理：配置错误，
+  拒绝启动（协议永远无法匹配，所有请求都会循环重定向）。
+- 监听地址不是本机回环地址、未启用原生 TLS，且 `SERVER_URL` 未配置或不是
+  `https://`：告警，提示密码与会话会以明文传输。
+
+反向代理不在受信任列表中时，Server 只能看到代理到 Server 这一段的协议，
+可能导致循环重定向。部署反向代理时 MUST 把它加入受信任代理。
+
+### 12.2 原生 TLS
+
+（`REQ-NET-03`、`ADR-0014`）
+
+- 配置证书与私钥后，`server` 与 `all-in-one` 只提供 HTTPS，启动时先加载一次
+  证书以尽早发现错误。
+- 一体化部署启用原生 TLS 时，内置 Worker 通过 HTTPS 连接本机地址
+  （第 10.1 节），只信任 Server 自己的证书（取证书文件中的第一张，
+  不包含系统信任库），不校验主机名。
+- 内置私有 CA 见第 12.4 节。
+
+### 12.3 Worker 连接校验
+
+（`REQ-NET-04`、`ADR-0015`）
+
+- `worker.server_url` MUST 为 `https://`；只有主机为 `127.0.0.1`、`::1` 或
+  `localhost` 时允许 `http://`。
+- 校验模式由 `worker.tls.verify` 指定：
+
+| 模式 | 说明 |
+| --- | --- |
+| `ca`（默认） | 使用系统信任的 CA；配置 `worker.tls.ca_file` 时只信任该文件中的证书，文件也可以直接是 Server 的自签证书 |
+| `none` | 不校验证书与主机名。还 MUST 配置 `worker.tls.insecure_ack: credentials-can-be-intercepted`，否则拒绝启动；每次启动都告警 |
+| `private-ca`（P1） | 信任 Server 内置私有 CA 的指纹，见第 12.4 节 |
+
+- Worker 在心跳中上报校验模式（`ca`、`none`、`loopback-http` 等），
+  记录在 `Worker.tls_verify`，平台管理员可以在 Worker 列表中看到。
+
+### 12.4 内置私有 CA（P1 / P2）
+
+（`REQ-NET-05`、`ADR-0015`）
+
+- 启用后，Server 生成私有 CA（有效期 10 年）与由它签发的 Server 证书
+  （有效期 1 年，主机名取自 `SERVER_URL` 与监听地址）。CA 私钥使用主密钥加密
+  存储。
+- Server 证书剩余有效期不足 60 天时自动签发新证书并切换，无需重启，
+  也不需要 Worker 参与。
+- 创建 Worker 时，响应除 Worker Token 外还给出 CA 指纹（SHA-256）。
+  Worker 以 `worker.tls.verify: private-ca` 与 `worker.tls.ca_fingerprint: <指纹>` 启动：
+  先在不发送任何数据的情况下完成 TLS 握手、取回证书链，确认链中有指纹匹配的
+  CA 后，再以该 CA 为唯一信任锚建立正式连接。CA 证书保存在 Worker 本地。
+- 未配置指纹时，首次连接信任收到的 CA（TOFU），保存并在日志中打印指纹，
+  供平台管理员与 Server 上显示的指纹人工核对。
+- （P2）CA 更换：剩余有效期不足 1 年时生成新 CA；心跳响应下发新 CA 指纹，
+  Worker 在心跳请求中回报已持有的指纹；过渡期内新旧 CA 同时受信任；
+  切换前 14、7、3、2、1 天仍有 Worker 未获得新指纹时通知平台管理员；
+  平台管理员可以推迟切换（不晚于旧 CA 到期）或临时回滚。
 
 ## 13. 通知
 
@@ -798,7 +936,7 @@ stateDiagram-v2
   - 恢复类：运行恢复；
   - 变更类：强制覆盖、删除。
 - **故障去重**：键为 `(主体, 事件, 故障特征)`，主体为作业、凭据或 Worker。
-  运行失败的故障特征由失败项的 `(目标端点, 目标 ref, 错误码)` 集合与运行级错误码
+  运行失败的故障特征由失败项的 `(目标仓库, 目标 ref, 错误码)` 集合与运行级错误码
   计算哈希得到。相同的键在静默期（默认 24 小时）内只发送一次，期间累计
   `suppressed_count`；故障特征变化即视为新故障，立即发送。
 - **恢复**：恢复事件立即发送，并清除该主体的全部 `NotifyState`。
@@ -810,6 +948,8 @@ stateDiagram-v2
 - **代理**：HTTP 类渠道使用默认读取环境变量的 HTTP 客户端，遵循
   `HTTP_PROXY` / `HTTPS_PROXY` / `NO_PROXY`；SMTP 直连配置的服务器，不使用代理。
 - IM 机器人（企业微信、钉钉、飞书）是通用 Webhook 的预置消息模板。
+- **链接**：消息中指向作业、运行等页面的超链接由 `SERVER_URL` 生成（第 12.1 节）；
+  未配置 `SERVER_URL` 时消息不带链接。
 
 ## 14. 配置版本与审计数据
 
@@ -817,7 +957,7 @@ stateDiagram-v2
 
 ### 14.1 配置版本
 
-- 作业的可执行配置（作业设置、端点、规则、触发设置）规范化为 JSON 快照，
+- 作业的可执行配置（作业设置、远程仓库、规则、触发设置）规范化为 JSON 快照，
   包含规则 `id` 与凭据 `id`，不包含任何秘密。
 - 保存时计算快照哈希；与当前版本相同则不产生新版本。
   不同则写入新的 `JobConfigRevision`（编号递增），并更新 `current_revision_id`。
@@ -835,19 +975,50 @@ stateDiagram-v2
 
 （`REQ-AUD-07`）
 
-| 数据 | 条件 | 默认保留期 |
-| --- | --- | --- |
-| 运行记录、Ref 结果、日志 | `has_changes = false` | 90 天后一并删除 |
-| 运行记录、Ref 结果 | `has_changes = true` | 永久 |
-| 执行日志 | `has_changes = true` | 1 年 |
-| 操作审计 | — | 1 年 |
-| 配置版本 | 被保留的运行引用，或为当前版本 | 随引用方保留 |
+| 数据 | 条件 | 默认保留期 | 配置项 |
+| --- | --- | --- | --- |
+| Ref 结果 | `action = noop`，或 `status = planned`（试运行） | 7 天 | `retention.unchanged_days` |
+| Ref 结果 | `status = success` 且为实际变更 | 永久 | `retention.changed_days`（空表示永久） |
+| Ref 结果 | `status ∈ failed / skipped` | 90 天 | `retention.failed_days` |
+| 运行记录 | 仍有被保留的 Ref 结果 | 随 Ref 结果保留 | — |
+| 运行记录 | 没有被保留的 Ref 结果且 `status = failed` | 90 天 | `retention.failed_days` |
+| 运行记录 | 其余 | 7 天 | `retention.unchanged_days` |
+| 执行日志 | `has_changes = true` | 1 年 | `retention.log_days` |
+| 执行日志 | `has_changes = false` | 随运行记录删除 | — |
+| 操作审计 | — | 1 年 | `retention.audit_days` |
+| 配置版本 | 被保留的运行引用，或为当前版本 | 随引用方保留 | — |
+| Ref 当前状态 | — | 不按时间清理，见第 14.4 节 | — |
 
-- 后台循环每天执行一次清理，保留期均可配置。
+- 保留期从 Ref 结果的 `scanned_at`（运行记录与日志从 `finished_at`）起算。
+- 后台循环每天执行一次清理，按批次删除，避免长事务。
 - 执行日志以 gzip 文件保存在 Server 数据目录下（`logs/<yyyy>/<mm>/<run_id>.log.gz`），
   数据库只保存路径与大小。
 - 单次运行日志超过上限（默认 10 MB）时，保留开头与结尾各一半，中间替换为截断标记，
   并设置 `log_truncated`。
+
+### 14.4 Ref 当前状态
+
+（`REQ-AUD-08`、`ADR-0017`）
+
+- `scanned_at` 是 Worker 读取两端 ref 的时刻（`ls-remote` 完成时），由 Worker 在
+  结果中上报；同一次运行的记录共用这个时间。
+- 非试运行的运行完成时，Server 在保存 Ref 结果的同一事务中更新 `RefState`：
+  - 对本次每条 Ref 结果插入或更新对应的 `(target_remote_id, target_ref)` 行；
+    `target_sha` 取运行后的目标 sha（成功时为 `new_sha`，否则为 `old_sha`）；
+    成功的实际变更同时更新 `changed_at`。
+  - 运行范围为全部 ref 且运行成功（没有失败项）时，即使本次没有任何 Ref 结果，
+    该作业中本次没有扫描到的行（ref 已不存在，或不再被规则匹配）也标记为失效：`status = invalid`，
+    `scanned_at` 与 `last_run_id` 记为发现失效的这次运行，其余字段保留最后的
+    有效值。已失效的行在之后的运行中保持不变，因此 `scanned_at` 即失效时间；
+    ref 重新出现时按普通结果覆盖，恢复为正常状态。行不会被删除。
+  - 限定 ref 的运行、部分成功的运行只更新涉及的行，不标记失效：某个目标无法
+    列出 ref 时，无法判断哪些行已经过时。
+  - 运行级错误（例如无法访问源仓库）不产生 Ref 结果，也不改动当前状态。
+- 查询接口按作业返回当前状态，可按目标仓库与结论（含 `invalid`）筛选，游标分页；
+  `(job_id, status)` 上有组合索引。
+- 不能用历史记录代替这张表：历史按保留期删除（无需同步的记录只保留 7 天），
+  长期未运行的作业在历史中可能已没有任何记录；从历史中取每个 ref 的最新一条，
+  代价也随运行次数增长，且无法按结论建索引。
 
 ## 15. API 概要
 
@@ -859,15 +1030,30 @@ stateDiagram-v2
 
 列表接口使用 `limit` + `cursor` 分页，返回 `items` 与 `next_cursor`。
 
+作业的远程仓库与规则不单独提供子资源，而是作为作业文档的一部分整体提交（`POST` 创建、
+`PUT` 替换）：一次保存只产生一个配置版本，不会出现远程仓库与规则不一致的中间状态。
+已有远程仓库与规则通过 `id` 保留身份，规则用名称指定适用的目标仓库。
+
+作业保存使用乐观并发控制，防止两人同时编辑时后保存者静默覆盖前者：
+
+- 作业带有 `version` 计数器。保存使内容（含名称、启用状态）实际变化时加一；
+  健康状态、重试次数等运行时状态的变化不计入。
+- 读取与保存作业的响应都带 `ETag: "<version>"`，作业文档中也包含 `version`。
+- `PUT` MUST 携带 `If-Match: "<version>"`：缺少时返回 `428`，
+  版本已过期时返回 `412`（`VERSION_CONFLICT`），客户端应重新读取后再修改。
+  `DELETE` 携带 `If-Match` 时同样校验，不携带时不校验。
+- 版本校验与递增在同一条条件更新中完成，并发保存时只有一方成功。
+
 | 范围 | 资源 |
 | --- | --- |
 | 认证 | `/auth/login`、`/auth/logout`、`/auth/password`、`/me` |
-| 平台管理 | `/admin/teams`（含配额）、`/admin/users`、`/admin/zones`、`/admin/zone-flow-policies`、`/admin/git-servers`、`/admin/git-servers/{id}/team-access`、`/admin/workers`、`/admin/audit-logs` |
+| 平台管理 | `/admin/teams`（含配额）、`/admin/teams/{team}/members`、`/admin/users`、`/admin/zones`、`/admin/zone-flow-policies`、`/admin/git-servers`、`/admin/git-servers/{id}/team-access`、`/admin/workers`、`/admin/audit-logs` |
 | 团队 | `/teams/{team}/members`、`/credentials`、`/credential-inspections`、`/git-servers`（含本团队访问级别） |
-| 作业 | `/teams/{team}/jobs`、`/jobs/{id}/endpoints`、`/jobs/{id}/rules`、`/jobs/{id}/webhook`、`/jobs/{id}/revisions` |
+| 作业 | `/teams/{team}/jobs`、`/jobs/{id}/webhook`、`/jobs/{id}/revisions` |
 | 触发 | `POST /teams/{team}/jobs/{id}/sync`（可选 `refs`）、`POST /teams/{team}/sync`（批量）、`POST /jobs/{id}/preview` 与 `POST /jobs/{id}/dry-run`（P1） |
-| 运行 | `/teams/{team}/runs`、`/runs/{id}`、`/runs/{id}/results`、`/runs/{id}/log`、`POST /runs/{id}/cancel` |
-| 审计 | `/teams/{team}/changes`（变更历史）、`/teams/{team}/audit-logs` |
+| 运行 | `/teams/{team}/runs`、`/runs/{id}`、`/runs/{id}/results`（游标分页）、`/runs/{id}/log`、`POST /runs/{id}/cancel` |
+| Ref 状态 | `/teams/{team}/jobs/{id}/refs`（游标分页，可按目标仓库与结论筛选） |
+| 审计 | `/teams/{team}/changes`（变更历史，游标分页）、`/teams/{team}/audit-logs` |
 | 通知 | `/teams/{team}/notify-channels`、`/teams/{team}/notify-subscriptions` |
 | Webhook 接收 | `POST /hooks/{provider}/{public_id}`（不在 `/api/v1` 下） |
 | Worker | `/worker/v1/*`（见第 10 节） |
@@ -882,6 +1068,7 @@ stateDiagram-v2
 | Web 框架 | FastAPI + Pydantic |
 | 持久化 | SQLAlchemy 2 + Alembic；默认 SQLite（WAL 模式），支持 PostgreSQL |
 | Git | 系统 `git` CLI ≥ 2.30 与 `git-lfs`（Worker 主机） |
+| 部署配置 | pydantic-settings（YAML 文件与环境变量，见第 17 节） |
 | 前端 | Vue 3 + TypeScript + Vite，构建为静态 SPA，由 Server 托管 |
 | 质量门禁 | `ruff format`、`ruff check`、`mypy --strict`、`pytest`、`markdownlint` |
 | 交付 | 容器镜像；离线安装包（wheel 与依赖、前端静态资源） |
@@ -906,6 +1093,10 @@ docs/        需求、设计、ADR
 - **集成测试**：使用本地 bare 仓库作为源和目标，覆盖真实的 fetch、push、
   `force-with-lease`、删除传播、镜像模式与 LFS；用 `git http-backend`
   覆盖 HTTPS 认证。
+- **数据库**：同一套测试分别在 SQLite 与 PostgreSQL 上运行（PostgreSQL 由
+  测试环境提供，每个测试使用独立数据库）。
+- **分离部署测试**：Server 与 Worker 作为独立进程经原生 TLS 通信，同步数千个
+  ref 与超过 Git `http.postBuffer` 的大包（分块传输）。
 - **越权测试**：对每个团队级接口执行跨团队访问并断言返回 `404`。
 - **兼容测试**：用 N-1 协议版本的 Worker 客户端跑通领取与上报。
 - **端到端测试**：一体化启动后，验证从触发、领取、执行、审计到通知的完整链路。
@@ -917,3 +1108,108 @@ docs/        需求、设计、ADR
 - 同一作业串行执行；不同作业推送同一目标仓库的不同 ref 可以并行。
 - `all-in-one` 入口中 Server 与 Worker 共享进程环境变量。为通知设置的代理变量
   也会影响 Worker 的 Git 访问，必要时用 `NO_PROXY` 排除 Git 主机。
+- Worker 协议全部是短轮询：领取每 2 秒一次，因此触发后最多延迟 2 秒才开始执行；
+  取消请求随续租响应下发，最长要等一个续租周期（30 秒）。
+  待评估的改进方向：增加一条由 Worker 发起的 SSE 下行通道，只传递信号
+  （有任务可领、取消某个运行、保活），领取、续租、日志与结果仍是独立请求，
+  租约不与连接存活绑定，并保留低频轮询兜底。展开前 MUST 重新评估是否有更好的
+  方案并完善细节（代理缓冲与超时、多实例下的事件分发等），以新的 ADR 记录。
+- Git 错误靠匹配报错文本归类，模式来自经验而非统计。后续另行设计采集机制：
+  汇总 `UNKNOWN_ERROR` 的报错原文与重试结果，统计每个模式的命中次数与结果，
+  据此集中调整分类。届时一并评估不依赖文本的信号来源，例如由 Worker 提供
+  凭据助手，以 Git 的 `erase` 调用判定认证失败。
+
+### 16.3 性能
+
+（`REQ-NFR-03`）
+
+规模模型：1000 个作业；单个源仓库 5000 个 ref 全部被规则匹配，同步到
+2 个目标仓库；默认 5 分钟轮询。
+
+开发约定：
+
+- **Git 操作按仓库批量执行**：每个远程仓库一次 `ls-remote`，源仓库一次
+  `fetch`（refspec 从标准输入传入），推送按批次进行，每批 100 个 ref。
+  新增的逐 ref 处理 MUST 说明为什么不能批量。
+- **数据库按运行批量读写**：Ref 结果批量插入；避免在循环中逐条查询（N+1）；
+  调度与领取相关的查询要有索引支撑。
+- **接口与界面分页**：运行列表、Ref 结果、变更历史都使用游标分页。
+
+已知的潜在热点，在性能测试中重点测量：
+
+| 位置 | 现状 | 风险 |
+| --- | --- | --- |
+| 快进判定 | 每个已变化的 ref 启动两个 Git 子进程 | 大量 ref 同时变化时耗时随数量线性增长；可改为批量判定 |
+| Ref 结果 | 每次运行为每个目标上的每个 ref 写一行，含"无变化"（`REQ-AUD-02`） | 5000 ref × 2 目标即每次运行 1 万行；"无变化"记录保留 7 天以限制总量 |
+| Ref 当前状态 | 每次运行更新涉及的每一行 | 同样随 ref 数量线性增长；需按作业批量读取后批量写入 |
+| 结果上报 | Worker 一次上报全部 Ref 结果 | 单个请求体较大，Server 在一个事务中写入 |
+| 轮询 | 每次轮询对源仓库执行完整的 `ls-remote` | 1000 个作业 × 5 分钟，Worker 每秒约 3 次 `ls-remote` |
+
+性能测试：
+
+- 测试代码放在 `tests/perf/`，不在默认的 `pytest` 中运行，需显式执行。
+- 使用本地 Git 服务器生成指定数量的 ref 与作业，在 SQLite 与 PostgreSQL
+  上分别测量：首次同步、无变化运行、少量 ref 变化、大量 ref 变化的耗时，
+  调度延迟，数据库增长量，以及 Server 与 Worker 的 CPU 和内存占用。
+- 结果记录在 `docs/perf/`，并据此在 `REQ-NFR-03` 中写入具体指标。
+
+## 17. 部署配置
+
+（`REQ-CFG-01`、`REQ-CFG-02`、`ADR-0016`）
+
+### 17.1 来源与优先级
+
+- 部署配置由一个配置模型定义，使用 pydantic-settings 从以下来源读取，
+  优先级从高到低：命令行参数、环境变量、YAML 配置文件、默认值。
+  各来源按配置项逐项合并，例如文件中写了 `server.tls.cert`、
+  环境变量中写了 `server.tls.key`，两者都生效。
+- 配置文件由 `--config` 或环境变量 `CODE_SYNCER_CONFIG` 指定，未指定时不读取文件。
+  指定的文件不存在、不是 YAML 映射、含未知配置项或非法值时，拒绝启动并指出
+  出错的配置项路径。
+- 配置只在启动时读取，修改后需要重启。
+
+### 17.2 环境变量映射
+
+- 环境变量名 = `CODE_SYNCER_` + 配置项路径转大写，层级之间用 `__`（双下划线）
+  连接。例如 `server.tls.cert` 对应 `CODE_SYNCER_SERVER__TLS__CERT`，
+  `master_key` 对应 `CODE_SYNCER_MASTER_KEY`。配置项名自身只含单下划线，
+  因此映射可逆、无歧义。
+- 列表类配置项在环境变量中写为逗号分隔的字符串，`[]` 表示空列表。
+- 值为空字符串的环境变量视为未设置。
+- 以 `CODE_SYNCER_` 开头、但不对应任何配置项的环境变量在启动时告警并忽略，
+  以便发现拼写错误或已改名的变量。下列变量不属于配置，不告警：
+  `CODE_SYNCER_CONFIG`，以及 Worker 传给 Git 子进程的
+  `CODE_SYNCER_GIT_USERNAME` / `CODE_SYNCER_GIT_PASSWORD`。
+
+### 17.3 敏感配置
+
+- `master_key` 与 `worker.token` 没有命令行参数。
+- 它们各有 `*_file` 形式（`master_key_file`、`worker.token_file`），
+  从文件读取并去掉首尾空白。两种形式同时配置时拒绝启动。
+
+### 17.4 配置项
+
+| 配置项 | 默认值 | 命令行参数 | 说明 |
+| --- | --- | --- | --- |
+| `data_dir` | `./data` | `--data-dir` | Server 数据目录（SQLite、日志、内置 Worker 缓存） |
+| `master_key` / `master_key_file` | 空 | 无 | 32 字节随机数的 base64；Server 必填 |
+| `database.url` | 数据目录下的 SQLite | 无 | SQLAlchemy 数据库地址 |
+| `server.host` | `127.0.0.1` | `--host` | 监听地址 |
+| `server.port` | `8080` | `--port` | 监听端口 |
+| `server.url` | 空 | `--server-url` | 见第 12.1 节 |
+| `server.trusted_proxies` | `[127.0.0.1, ::1]` | 无 | 见第 12.1 节 |
+| `server.hsts_max_age` | `2592000` | 无 | 见第 12.1 节 |
+| `server.tls.cert` / `server.tls.key` | 空 | `--tls-cert` / `--tls-key` | 见第 12.2 节 |
+| `worker.server_url` | 空 | `--server-url` | 独立 Worker 必填，见第 12.3 节 |
+| `worker.token` / `worker.token_file` | 空 | 无 | 独立 Worker 必填 |
+| `worker.cache_dir` | `./cache` | `--cache-dir` | 独立 Worker 的仓库缓存目录 |
+| `worker.concurrency` | `4` | `--concurrency` | 最大并发运行数 |
+| `worker.tls.verify` | `ca` | `--tls-verify` | 见第 12.3 节 |
+| `worker.tls.ca_file` | 空 | `--ca-file` | 见第 12.3 节 |
+| `worker.tls.insecure_ack` | 空 | 无 | 见第 12.3 节；刻意不提供命令行参数 |
+
+- `server` 与 `all-in-one` 读取顶层与 `server.*`；独立 Worker 读取 `worker.*`。
+  同一个文件可以同时包含两部分，各入口忽略与自己无关的部分。
+- 数据保留的配置项（`retention.*`，第 14.3 节）随清理功能一起实现（M3）。
+- `all-in-one` 的内置 Worker 不读取 `worker.*`：它连接本机地址（第 10.1 节），
+  缓存放在数据目录下。

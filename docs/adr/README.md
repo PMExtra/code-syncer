@@ -20,6 +20,12 @@
 | [ADR-0010](./0010-zone-flow-policy.md) | 区域流向策略 | 已接受 |
 | [ADR-0011](./0011-config-revision-and-audit-retention.md) | 配置版本化、软删除与分级数据保留 | 已接受 |
 | [ADR-0012](./0012-credential-inspection-and-rotation.md) | 凭据检测与轮转由 Worker 执行 | 已接受 |
+| [ADR-0013](./0013-plain-http-git-servers.md) | 允许按 Git 服务器登记明文 HTTP 地址 | 已接受 |
+| [ADR-0014](./0014-server-url-native-tls-and-proxies.md) | Server 访问地址、原生 TLS 与反向代理 | 已接受 |
+| [ADR-0015](./0015-worker-tls-verification-and-private-ca.md) | Worker 证书校验模式与内置私有 CA | 已接受 |
+| [ADR-0016](./0016-unified-deployment-config.md) | 统一的部署配置：YAML 文件与环境变量映射 | 已接受 |
+| [ADR-0017](./0017-ref-state-and-history.md) | Ref 当前状态与逐条历史记录 | 已接受 |
+| [ADR-0018](./0018-git-error-classification.md) | Git 错误归类：只识别确定的报错，其余记为未知 | 已接受 |
 
 ## 模板
 
