@@ -43,6 +43,8 @@ from code_syncer.server.schemas import (
     CredentialIn,
     CredentialOut,
     CredentialUpdate,
+    InspectionIn,
+    InspectionOut,
     JobIn,
     JobOut,
     JobSaveOut,
@@ -58,12 +60,14 @@ from code_syncer.server.schemas import (
     SyncIn,
     SyncOut,
     TeamGitServerOut,
+    TokenInfoOut,
     TriggerOut,
     WebhookIn,
     WebhookOut,
     WebhookSecretOut,
 )
 from code_syncer.server.services import audit_query, platform, policy
+from code_syncer.server.services import inspections as inspection_service
 from code_syncer.server.services import jobs as job_service
 from code_syncer.server.services import members as member_service
 from code_syncer.server.services import runs as run_service
@@ -226,6 +230,7 @@ def update_credential(
     cred = ctx.get(Credential, credential_id, "credential")
     before = _credential_audit(cred)
     fields = body.model_dump(exclude_unset=True)
+    reauth = False
     if "name" in fields and body.name:
         cred.name = body.name
     if "username" in fields and body.username is not None and body.username != cred.username:
@@ -234,6 +239,7 @@ def update_credential(
         # username or secret then cannot invalidate the new one (design §8.8).
         cred.secret_version = Credential.secret_version + 1
         cred.status, cred.last_error = "unknown", None
+        reauth = True
     if "expires_at" in fields:
         cred.expires_at = body.expires_at
     if body.secret is not None:
@@ -242,6 +248,10 @@ def update_credential(
         )
         cred.secret_version = Credential.secret_version + 1
         cred.status, cred.last_error = "unknown", None
+        reauth = True
+    if reauth:
+        # What failed with the old username or secret may now go through (design §9.5).
+        job_service.forget_source_state(ctx.db, cred.id)
     try:
         ctx.db.flush()
     except IntegrityError as exc:
@@ -262,6 +272,48 @@ def update_credential(
     )
     ctx.db.commit()
     return _credentials_out(ctx, [cred])[0]
+
+
+def _inspection_out(task: inspection_service.Task) -> InspectionOut:
+    report = task.report if task.status in ("succeeded", "failed") else None
+    token = report.token if report is not None else None
+    return InspectionOut(
+        id=task.id,
+        status="running" if task.status == "finishing" else task.status,  # type: ignore[arg-type]
+        created_at=task.created_at,
+        expires_at=task.expires_at,
+        token=None
+        if token is None
+        else TokenInfoOut(
+            name=token.name,
+            active=token.active,
+            expires_at=token.expires_at,
+            scopes=token.scopes,
+            can_rotate=inspection_service.can_rotate(token),
+        ),
+        connected=report.connected if report is not None else None,
+        error_code=report.error_code if report is not None else None,
+        error_message=report.error_message if report is not None else "",
+        credential_updated=task.credential_updated,
+    )
+
+
+@router.post("/credential-inspections", status_code=202)
+def create_inspection(body: InspectionIn, ctx: Ctx, vault: VaultDep) -> InspectionOut:
+    """Inspect a token or test a connection on a worker (REQ-SRV-03/05, design §11.1)."""
+    ctx.require(Role.MAINTAINER)
+    task = inspection_service.create(ctx, body, vault)
+    ctx.db.rollback()  # read-only: nothing of the task is stored
+    return _inspection_out(task)
+
+
+@router.get("/credential-inspections/{task_id}")
+def get_inspection(task_id: str, ctx: Ctx) -> InspectionOut:
+    ctx.require(Role.MAINTAINER)
+    task = inspection_service.store.get(ctx.team_id, task_id)
+    if task is None:
+        raise not_found("credential inspection")
+    return _inspection_out(task)
 
 
 @router.delete("/credentials/{credential_id}", status_code=204)

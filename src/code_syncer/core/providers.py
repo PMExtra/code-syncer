@@ -68,7 +68,9 @@ class GitLabProvider:
     """
 
     kind: ClassVar[str] = "gitlab"
-    capabilities: ClassVar[frozenset[Capability]] = frozenset({Capability.WEBHOOK})
+    capabilities: ClassVar[frozenset[Capability]] = frozenset(
+        {Capability.WEBHOOK, Capability.TOKEN_INSPECT}  # the API side runs on workers
+    )
     EVENTS: ClassVar[dict[str, str]] = {"Push Hook": "push", "Tag Push Hook": "tag_push"}
 
     def verify(self, headers: Mapping[str, str], body: bytes, secret_hash: str) -> bool:
@@ -92,6 +94,11 @@ class GitLabProvider:
 
 
 PROVIDERS: dict[str, Provider] = {p.kind: p for p in (GenericProvider(), GitLabProvider())}
+
+
+def provider_capabilities(kind: str) -> frozenset[Capability]:
+    provider = PROVIDERS.get(kind)
+    return provider.capabilities if provider is not None else frozenset()
 
 
 def webhook_provider(kind: str) -> WebhookCapable | None:

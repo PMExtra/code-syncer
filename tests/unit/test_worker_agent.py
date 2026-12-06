@@ -226,7 +226,9 @@ def test_claimed_run_that_cannot_be_started_gives_its_slot_back(
         def heartbeat(self, running: int) -> None:
             pass
 
-        def claim_work(self, max_runs: int, max_probes: int) -> ClaimResponse:
+        def claim_work(
+            self, max_runs: int, max_probes: int, max_credential_tasks: int = 0
+        ) -> ClaimResponse:
             stop.set()
             return ClaimResponse(runs=[_spec()])
 

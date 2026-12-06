@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import date, datetime
 
 from pydantic import BaseModel, Field
 
@@ -26,6 +26,8 @@ class ClaimRequest(BaseModel):
     max_runs: int = Field(default=1, ge=0, le=64)
     # Polling probes this worker takes besides runs; older workers send none (design §9.5).
     max_probes: int = Field(default=0, ge=0, le=64)
+    # Credential inspections and connection tests (design §11.1); older workers send none.
+    max_credential_tasks: int = Field(default=0, ge=0, le=16)
 
 
 class CredentialSpec(BaseModel):
@@ -78,9 +80,39 @@ class ProbeSpec(BaseModel):
     lease_seconds: int
 
 
+class CredentialTaskSpec(BaseModel):
+    """Inspect a token through the platform API and/or list a repository (design §11.1)."""
+
+    task_id: str
+    lease_token: str
+    lease_seconds: int
+    provider: str
+    base_url: str  # the git server's HTTP address; platform APIs live below it
+    ca_bundle: str | None = None
+    credential: CredentialSpec
+    inspect_token: bool = False
+    remote: RemoteSpec | None = None  # ls-remote this repository when given
+
+
 class ClaimResponse(BaseModel):
     runs: list[RunSpec] = []
     probes: list[ProbeSpec] = []
+    credential_tasks: list[CredentialTaskSpec] = []
+
+
+class TokenInfo(BaseModel):
+    name: str = ""
+    active: bool
+    expires_at: date | None = None  # None: never expires
+    scopes: list[str] = []
+
+
+class CredentialTaskReport(BaseModel):
+    lease_token: str
+    token: TokenInfo | None = None  # when the token was inspected successfully
+    connected: bool | None = None  # when a repository was listed: whether it worked
+    error_code: ErrorCode | None = None
+    error_message: str = ""
 
 
 class ProbeReport(BaseModel):

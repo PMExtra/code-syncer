@@ -598,3 +598,41 @@ def test_req_trg_05_a_config_run_skips_a_retrys_backoff(platform: Platform, zone
     _put(p, job_id, rules=[{"source_pattern": "refs/tags/*"}], poll_interval_seconds=None)
     assert _runs(p, job_id) == [("queued", ["config", "config"])]
     assert p.agent.run_once() == 1
+
+
+def test_req_trg_02_a_mended_credential_is_synced_again(platform: Platform, zones: Zones) -> None:
+    """design §9.5: what failed to authenticate was recorded as dealt with; a new
+    secret, or a check finding the credential valid again, makes polling sync it."""
+    p = platform
+    job_id = zones.job("j")
+    cred_id = zones.cred["near"]
+    cred = p.t(f"/credentials/{cred_id}")
+
+    def seen(status: str | None = None) -> None:
+        with p.app.state.sessionmaker() as db:
+            job = db.get(SyncJob, job_id)
+            found = db.get(Credential, cred_id)
+            assert job is not None and found is not None
+            job.source_fingerprint = "f" * 64
+            if status:
+                found.status = status
+            db.commit()
+
+    seen()
+    p.api.call("PATCH", cred, 200, json={"name": "renamed"})
+    assert _fingerprint(p, job_id) == "f" * 64
+    p.api.call("PATCH", cred, 200, json={"secret": TOKEN})
+    assert _fingerprint(p, job_id) is None
+
+    source = next(r for r in _job(p, job_id)["remotes"] if r["credential_id"] == cred_id)
+    check = {"credential_id": cred_id, "repo_path": source["repo_path"]}
+    p.agent.client.heartbeat(0)
+    seen("valid")
+    p.api.post(p.t("/credential-inspections"), check, expect=202)
+    assert p.agent.credential_task_once() == 1
+    assert _fingerprint(p, job_id) == "f" * 64  # it was never in doubt
+    seen("invalid")
+    p.api.post(p.t("/credential-inspections"), check, expect=202)
+    assert p.agent.credential_task_once() == 1
+    assert p.api.get(cred)["status"] == "valid"
+    assert _fingerprint(p, job_id) is None

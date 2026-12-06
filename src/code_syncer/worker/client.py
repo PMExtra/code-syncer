@@ -15,6 +15,7 @@ from code_syncer.core.protocol import (
     PROTOCOL_VERSION,
     ClaimRequest,
     ClaimResponse,
+    CredentialTaskReport,
     HeartbeatRequest,
     LeaseRequest,
     LeaseResponse,
@@ -90,12 +91,22 @@ class WorkerClient:
     def claim(self, max_runs: int) -> list[RunSpec]:
         return self.claim_work(max_runs, 0).runs
 
-    def claim_work(self, max_runs: int, max_probes: int) -> ClaimResponse:
-        """Runs and polling probes (design §9.5) in one request."""
+    def claim_work(
+        self, max_runs: int, max_probes: int, max_credential_tasks: int = 0
+    ) -> ClaimResponse:
+        """Runs, polling probes (design §9.5) and credential tasks (§11.1) in one request."""
         response = self._post(
-            "/worker/v1/claim", ClaimRequest(max_runs=max_runs, max_probes=max_probes)
+            "/worker/v1/claim",
+            ClaimRequest(
+                max_runs=max_runs,
+                max_probes=max_probes,
+                max_credential_tasks=max_credential_tasks,
+            ),
         )
         return _parse(response, ClaimResponse)
+
+    def report_credential_task(self, task_id: str, report: CredentialTaskReport) -> None:
+        self._post(f"/worker/v1/credential-tasks/{task_id}/result", report)
 
     def report_probe(self, job_id: str, report: ProbeReport) -> ProbeResultResponse:
         response = self._post(f"/worker/v1/probes/{job_id}/result", report)

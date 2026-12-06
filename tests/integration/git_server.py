@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import datetime as dt
 import ipaddress
+import json
 import os
 import ssl
 import subprocess
@@ -127,6 +128,10 @@ class GitHttpServer:
         self.users = users
         self.requests: list[tuple[str, str | None]] = []  # (path, user)
         self.chunked_requests = 0
+        # A stand-in for GitLab's token self-inspection API (design §11.1): token ->
+        # its description. ``api_status`` forces another answer, e.g. 403 or 404.
+        self.api_tokens: dict[str, dict[str, Any]] = {}
+        self.api_status: int | None = None
         self.ca_pem, cert, key = make_tls_material(root)
         self._httpd = make_server(
             "127.0.0.1", 0, self._app, server_class=_ThreadingServer, handler_class=_QuietHandler
@@ -159,7 +164,30 @@ class GitHttpServer:
             return None
         return user if self.users.get(user) == password else None
 
+    def _token_api(self, environ: dict[str, Any], start_response: Any) -> Iterable[bytes]:
+        token = environ.get("HTTP_PRIVATE_TOKEN", "")
+        self.requests.append((environ.get("PATH_INFO", ""), None))
+        reasons = {
+            200: "OK",
+            302: "Found",
+            401: "Unauthorized",
+            403: "Forbidden",
+            404: "Not Found",
+            502: "Bad Gateway",
+        }
+        status = self.api_status or (200 if token in self.api_tokens else 401)
+        body: Any = (
+            self.api_tokens[token] if status == 200 else {"message": f"{status} {reasons[status]}"}
+        )
+        headers = [("Content-Type", "application/json")]
+        if status == 302:
+            headers.append(("Location", "https://elsewhere.invalid/api/v4/x"))
+        start_response(f"{status} {reasons[status]}", headers)
+        return [json.dumps(body).encode()]
+
     def _app(self, environ: dict[str, Any], start_response: Any) -> Iterable[bytes]:
+        if environ.get("PATH_INFO") == "/api/v4/personal_access_tokens/self":
+            return self._token_api(environ, start_response)
         user = self._user(environ)
         self.requests.append((environ.get("PATH_INFO", ""), user))
         if user is None:

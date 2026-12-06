@@ -11,9 +11,10 @@ from pathlib import Path
 import httpx
 
 from code_syncer.core.errors import ErrorCode
-from code_syncer.core.protocol import ProbeSpec, RunResultReport, RunSpec
+from code_syncer.core.protocol import CredentialTaskSpec, ProbeSpec, RunResultReport, RunSpec
 from code_syncer.core.redact import redact
 from code_syncer.worker.client import LeaseLost, ProtocolError, WorkerClient
+from code_syncer.worker.credential_task import run_credential_task
 from code_syncer.worker.executor import RunExecutor
 from code_syncer.worker.git import Control, GitSession
 from code_syncer.worker.probe import run_probe
@@ -57,17 +58,20 @@ class WorkerAgent:
         *,
         max_concurrency: int = 4,
         max_probes: int = 4,
+        max_credential_tasks: int = 2,
         poll_seconds: float = 2.0,
     ) -> None:
         self.client = client
         self.cache_root = cache_root
         self.max_concurrency = max_concurrency
         self.max_probes = max_probes  # concurrent polling probes, apart from runs
+        self.max_credential_tasks = max_credential_tasks  # inspections, connection tests
         self.poll_seconds = poll_seconds
         self.report_retry_max_seconds = 30.0
         self.report_give_up_seconds = 300.0
         self._active = 0
         self._probing = 0
+        self._checking = 0
         self._lock = threading.Lock()
 
     def run_once(self) -> int:
@@ -84,6 +88,23 @@ class WorkerAgent:
             self.probe(spec)
         return len(probes)
 
+    def credential_task_once(self) -> int:
+        """Claim and run credential tasks synchronously; returns how many ran."""
+        tasks = self.client.claim_work(0, 0, self.max_credential_tasks).credential_tasks
+        for spec in tasks:
+            self.credential_task(spec)
+        return len(tasks)
+
+    def credential_task(self, spec: CredentialTaskSpec) -> None:
+        """One check, reported once: someone is waiting for it, briefly (design §11.1)."""
+        report = run_credential_task(spec)
+        try:
+            self.client.report_credential_task(spec.task_id, report)
+        except LeaseLost:
+            log.info("credential task %s outlived its lease; dropped", spec.task_id)
+        except (httpx.HTTPError, ProtocolError) as exc:
+            log.warning("credential task report %s failed: %s", spec.task_id, exc)
+
     def probe(self, spec: ProbeSpec) -> None:
         """One probe, reported once: a lost report is retried an interval later."""
         report = run_probe(spec)
@@ -99,6 +120,9 @@ class WorkerAgent:
         with (
             ThreadPoolExecutor(self.max_concurrency, thread_name_prefix="run") as pool,
             ThreadPoolExecutor(max(1, self.max_probes), thread_name_prefix="probe") as probes,
+            ThreadPoolExecutor(
+                max(1, self.max_credential_tasks), thread_name_prefix="credential"
+            ) as checks,
         ):
             while not stop.is_set():
                 try:
@@ -108,8 +132,11 @@ class WorkerAgent:
                     with self._lock:
                         free = self.max_concurrency - self._active
                         free_probes = self.max_probes - self._probing
-                    if free > 0 or free_probes > 0:
-                        work = self.client.claim_work(max(free, 0), max(free_probes, 0))
+                        free_checks = self.max_credential_tasks - self._checking
+                    if free > 0 or free_probes > 0 or free_checks > 0:
+                        work = self.client.claim_work(
+                            max(free, 0), max(free_probes, 0), max(free_checks, 0)
+                        )
                         for spec in work.runs:
                             with self._lock:
                                 self._active += 1
@@ -128,6 +155,15 @@ class WorkerAgent:
                                 with self._lock:
                                     self._probing -= 1
                                 raise
+                        for task in work.credential_tasks:
+                            with self._lock:
+                                self._checking += 1
+                            try:
+                                checks.submit(self._credential_task_counted, task)
+                            except BaseException:
+                                with self._lock:
+                                    self._checking -= 1
+                                raise
                 except (httpx.HTTPError, LeaseLost, ProtocolError) as exc:
                     log.warning("server unreachable: %s", exc)
                 except Exception:
@@ -144,6 +180,15 @@ class WorkerAgent:
         finally:
             with self._lock:
                 self._probing -= 1
+
+    def _credential_task_counted(self, spec: CredentialTaskSpec) -> None:
+        try:
+            self.credential_task(spec)
+        except Exception:
+            log.exception("credential task %s failed unexpectedly", spec.task_id)
+        finally:
+            with self._lock:
+                self._checking -= 1
 
     def _execute_counted(self, spec: RunSpec) -> None:
         try:

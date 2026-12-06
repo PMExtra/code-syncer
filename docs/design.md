@@ -910,6 +910,47 @@ sequenceDiagram
 - 后端保存接口不要求检测结果；保存前的检测是界面流程。
 - 已保存凭据的"测试连接"复用同一机制，由 Server 解密后下发。
 
+接口与语义：
+
+- `POST /teams/{team}/credential-inspections` 创建检测任务，权限同管理凭据
+  （第 5.1 节），返回 `202` 与任务 ID。请求体二选一：
+  - 未保存的凭据：`git_server_id`、`kind`、`username`、`secret`；
+    团队对该服务器的访问级别要求与创建凭据相同；
+  - 已保存的凭据（测试连接）：`credential_id`。
+
+  另可带 `repo_path`，同时以 `ls-remote` 验证能否读取该仓库。
+- 检测内容：
+  - 服务器的 Provider 具备 `TOKEN_INSPECT` 且凭据为 Token 时，调用平台 API
+    检测：有效性、到期时间、权限范围，以及是否具备轮转所需的 `api` 或
+    `self_rotate`。GitLab 为 `GET /api/v4/personal_access_tokens/self`，
+    个人、项目、群组访问令牌都用这个接口。
+  - 给出 `repo_path` 时执行 `ls-remote`，不读取对象。Token 检测返回
+    `AUTH_FAILED` 时不再执行；其他检测错误（例如只有 `read_repository`
+    权限的 Token 调用 API 得到 403）不影响 `ls-remote`，两者都返回给调用者，
+    错误码以 `ls-remote` 的为准。
+  - 两者都不适用（例如通用 Git 且未给出 `repo_path`）时返回 `422`。
+- 结果分类与运行一致（第 8.8 节）：API 返回 401 或 Token 未激活为
+  `AUTH_FAILED`；返回 403 为 `ACCESS_DENIED`；网络、TLS 与超时各有错误码；
+  其余（例如 404、响应不是预期的 JSON，可能不是 GitLab 或版本过旧）
+  为 `UNKNOWN_ERROR`，附带说明。
+- `GET /teams/{team}/credential-inspections/{id}` 查询结果，其他团队的任务返回
+  `404`。状态为 `pending`（等待领取）、`running`、`succeeded`、`failed`、
+  `expired`。
+- 生命周期：任务创建后 60 秒内须完成，否则为 `expired`，迟到的上报返回 `409`。
+  结果在完成后保留 60 秒供查询，然后丢弃。凭据明文在被领取时从任务中移除。
+  每个团队最多 20 个、全局最多 1000 个未完成的任务，连同保留中的结果最多
+  5000 个，超出返回 `429`。
+- "在线 Worker"指已启用、覆盖该服务器区域、最近 60 秒内访问过 Server 的
+  Worker。旧版本 Worker 不领取凭据任务，任务会超时。
+- 测试已保存的凭据时，若凭据在任务创建后被修改（`secret_version` 变化，
+  第 8.8 节），结果只返回给调用者，不写入凭据。否则写入：
+  `last_checked_at` 总是更新；`AUTH_FAILED` 或 Token 未激活时状态为
+  `invalid`；全部成功，或 `ls-remote` 成功（证明 Git 访问可用）时状态为
+  `valid`，`last_error` 记录其余的检测错误（没有则清空），检测到 Token 信息时
+  以其到期时间覆盖 `expires_at`（无限期为空）；其他错误只记录 `last_error`，
+  不改变状态。
+- 尚未在真实 GitLab 上验证：响应格式依据 GitLab 文档，测试使用模拟接口。
+
 ### 11.2 到期提醒
 
 （`REQ-SRV-06`）

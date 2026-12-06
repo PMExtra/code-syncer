@@ -9,6 +9,7 @@ from fastapi import APIRouter
 from code_syncer.core.protocol import (
     ClaimRequest,
     ClaimResponse,
+    CredentialTaskReport,
     HeartbeatRequest,
     LeaseRequest,
     LeaseResponse,
@@ -19,6 +20,7 @@ from code_syncer.core.protocol import (
     RunResultResponse,
 )
 from code_syncer.server.deps import Db, LogsDep, SettingsDep, VaultDep, WorkerDep
+from code_syncer.server.services import inspections as inspection_service
 from code_syncer.server.services import probes as probe_service
 from code_syncer.server.services import runs as run_service
 
@@ -55,7 +57,8 @@ def claim(
         log.exception("cannot lease probes; handing out the claimed runs alone")
         db.rollback()
         probes = []
-    return ClaimResponse(runs=runs, probes=probes)
+    credential_tasks = inspection_service.claim(worker, body.max_credential_tasks)
+    return ClaimResponse(runs=runs, probes=probes, credential_tasks=credential_tasks)
 
 
 @router.post("/probes/{job_id}/result")
@@ -64,6 +67,20 @@ def report_probe(job_id: str, body: ProbeReport, worker: WorkerDep, db: Db) -> P
     triggered = probe_service.report_probe(db, job_id, body)
     db.commit()
     return ProbeResultResponse(triggered=triggered)
+
+
+@router.post("/credential-tasks/{task_id}/result", status_code=204)
+def report_credential_task(
+    task_id: str, body: CredentialTaskReport, worker: WorkerDep, db: Db
+) -> None:
+    del worker  # authenticates the call; the lease token names the task
+    task, updated = inspection_service.report(db, task_id, body)
+    try:
+        db.commit()
+    except Exception:
+        inspection_service.complete(task, body, updated=False)
+        raise
+    inspection_service.complete(task, body, updated=updated)
 
 
 @router.post("/runs/{run_id}/lease")

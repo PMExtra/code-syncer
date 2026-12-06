@@ -101,6 +101,15 @@ class World:
         self.owner.put(f"/api/v1/teams/{TEAM}/jobs/{job}/webhook", {}, expect=201)
         return job
 
+    def inspection_body(self) -> dict[str, Any]:
+        self.p.agent.client.heartbeat(0)  # an online worker covers the zone
+        return {"credential_id": self.credential_id}
+
+    def new_inspection(self) -> str:
+        body = self.inspection_body()
+        out = self.owner.post(f"/api/v1/teams/{TEAM}/credential-inspections", body, expect=202)
+        return str(out["id"])
+
     def new_member(self) -> str:
         name = f"extra{next(self.counter)}"
         created = self.p.api.post("/api/v1/admin/users", {"username": name}, expect=201)
@@ -186,6 +195,18 @@ MATRIX: dict[tuple[str, str], tuple[Role, Build]] = {
     ("GET", "/credentials/{credential_id}"): (
         Role.VIEWER,
         lambda w, t: Call("GET", w.path(PREFIX + "/credentials/{c}", t, c=w.credential_id)),
+    ),
+    ("POST", "/credential-inspections"): (
+        Role.MAINTAINER,
+        lambda w, t: Call(
+            "POST", w.path(PREFIX + "/credential-inspections", t), w.inspection_body()
+        ),
+    ),
+    ("GET", "/credential-inspections/{task_id}"): (
+        Role.MAINTAINER,
+        lambda w, t: Call(
+            "GET", w.path(PREFIX + "/credential-inspections/{i}", t, i=w.new_inspection())
+        ),
     ),
     ("POST", "/credentials"): (
         Role.MAINTAINER,

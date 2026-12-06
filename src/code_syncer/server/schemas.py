@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import date, datetime
 from typing import Any, Literal
 
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
 
 from code_syncer.core.rules import NonFastForward
 
@@ -297,6 +297,46 @@ class CredentialOut(OrmModel):
     created_at: datetime
     # False while the team's access to the server is below read (ADR-0019).
     usable: bool = True
+
+
+class InspectionIn(BaseModel):
+    """Either a saved credential (connection test) or an unsaved one (design §11.1)."""
+
+    credential_id: str | None = None
+    git_server_id: str | None = None
+    kind: Literal["token", "basic", "ssh_key"] = "token"
+    username: str = ""
+    secret: str | None = Field(default=None, min_length=1, max_length=20000)
+    repo_path: str | None = Field(default=None, min_length=1, max_length=500)
+
+    @model_validator(mode="after")
+    def _one_credential(self) -> InspectionIn:
+        saved = self.credential_id is not None
+        unsaved = self.git_server_id is not None or self.secret is not None
+        if saved == unsaved or (unsaved and (self.git_server_id is None or self.secret is None)):
+            raise ValueError("give either credential_id, or git_server_id with secret")
+        return self
+
+
+class TokenInfoOut(BaseModel):
+    name: str
+    active: bool
+    expires_at: date | None
+    scopes: list[str]
+    can_rotate: bool  # has api or self_rotate (REQ-SRV-05)
+
+
+class InspectionOut(BaseModel):
+    id: str
+    status: Literal["pending", "running", "succeeded", "failed", "expired"]
+    created_at: datetime
+    expires_at: datetime
+    token: TokenInfoOut | None = None
+    connected: bool | None = None
+    error_code: str | None = None
+    error_message: str = ""
+    # Whether the outcome was written onto the tested credential (design §11.1).
+    credential_updated: bool = False
 
 
 # ---- jobs -----------------------------------------------------------------
