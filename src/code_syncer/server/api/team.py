@@ -2,10 +2,7 @@
 
 from __future__ import annotations
 
-import base64
-import json
 import re
-from datetime import datetime
 from typing import Annotated
 
 from fastapi import APIRouter, Query, Request, Response
@@ -32,6 +29,7 @@ from code_syncer.server.models import (
     new_id,
     utcnow,
 )
+from code_syncer.server.paging import decode_cursor, decode_keys, encode_cursor, encode_keys
 from code_syncer.server.schemas import (
     BatchSyncIn,
     BatchSyncOut,
@@ -43,6 +41,8 @@ from code_syncer.server.schemas import (
     JobIn,
     JobOut,
     JobSaveOut,
+    MemberIn,
+    MemberOut,
     Page,
     RefResultOut,
     RefStateOut,
@@ -55,6 +55,7 @@ from code_syncer.server.schemas import (
     TriggerOut,
 )
 from code_syncer.server.services import jobs as job_service
+from code_syncer.server.services import members as member_service
 from code_syncer.server.services import runs as run_service
 from code_syncer.server.team_scope import Role, TeamContext
 
@@ -63,31 +64,31 @@ router = APIRouter(prefix="/api/v1/teams/{team}", tags=["team"])
 Limit = Annotated[int, Query(ge=1, le=500)]
 
 
-def _encode_cursor(created_at: datetime, row_id: str) -> str:
-    return base64.urlsafe_b64encode(f"{created_at.isoformat()}|{row_id}".encode()).decode()
+# ---- members (design §5.1) -------------------------------------------------
 
 
-def _decode_cursor(cursor: str) -> tuple[datetime, str]:
-    try:
-        stamp, row_id = base64.urlsafe_b64decode(cursor.encode()).decode().split("|", 1)
-        return datetime.fromisoformat(stamp), row_id
-    except ValueError as exc:
-        raise unprocessable("invalid cursor") from exc
+@router.get("/members")
+def list_members(ctx: Ctx) -> Page[MemberOut]:
+    return Page(items=member_service.list_members(ctx.db, ctx.team))
 
 
-def _encode_keys(*values: str) -> str:
-    """Opaque keyset cursor over several string columns."""
-    return base64.urlsafe_b64encode(json.dumps(values).encode()).decode()
+@router.put("/members")
+def set_member(body: MemberIn, ctx: Ctx) -> MemberOut:
+    ctx.require(Role.OWNER)
+    out = member_service.set_member(
+        ctx.db, ctx.team, body.username, body.role, actor_user_id=ctx.user.id, keep_owner=True
+    )
+    ctx.db.commit()
+    return out
 
 
-def _decode_keys(cursor: str, count: int) -> list[str]:
-    try:
-        values = json.loads(base64.urlsafe_b64decode(cursor.encode()))
-    except ValueError as exc:
-        raise unprocessable("invalid cursor") from exc
-    if not isinstance(values, list) or len(values) != count:
-        raise unprocessable("invalid cursor")
-    return [str(v) for v in values]
+@router.delete("/members/{user_id}", status_code=204)
+def remove_member(user_id: str, ctx: Ctx) -> None:
+    ctx.require(Role.OWNER)
+    member_service.remove_member(
+        ctx.db, ctx.team, user_id, actor_user_id=ctx.user.id, keep_owner=True
+    )
+    ctx.db.commit()
 
 
 # ---- git servers ----------------------------------------------------------
@@ -415,7 +416,7 @@ def list_runs(
     if job_id:
         stmt = stmt.where(Run.job_id == job_id)
     if cursor:
-        stamp, row_id = _decode_cursor(cursor)
+        stamp, row_id = decode_cursor(cursor)
         stmt = stmt.where(
             or_(Run.created_at < stamp, and_(Run.created_at == stamp, Run.id < row_id))
         )
@@ -423,9 +424,7 @@ def list_runs(
         ctx.db.scalars(stmt.order_by(Run.created_at.desc(), Run.id.desc()).limit(limit + 1))
     )
     next_cursor = (
-        _encode_cursor(rows[limit - 1].created_at, rows[limit - 1].id)
-        if len(rows) > limit
-        else None
+        encode_cursor(rows[limit - 1].created_at, rows[limit - 1].id) if len(rows) > limit else None
     )
     return Page(items=[_run_out(ctx, r) for r in rows[:limit]], next_cursor=next_cursor)
 
@@ -450,12 +449,12 @@ def get_run_results(
     order = (RefResult.target_remote_id, RefResult.target_ref, RefResult.id)
     stmt = select(RefResult).where(RefResult.run_id == run.id)
     if cursor:
-        stmt = stmt.where(tuple_(*order) > tuple_(*_decode_keys(cursor, 3)))
+        stmt = stmt.where(tuple_(*order) > tuple_(*decode_keys(cursor, 3)))
     rows = list(ctx.db.scalars(stmt.order_by(*order).limit(limit + 1)))
     last = rows[limit - 1] if len(rows) > limit else None
     return Page(
         items=[RefResultOut.model_validate(r) for r in rows[:limit]],
-        next_cursor=_encode_keys(last.target_remote_id, last.target_ref, last.id) if last else None,
+        next_cursor=encode_keys(last.target_remote_id, last.target_ref, last.id) if last else None,
     )
 
 
@@ -477,12 +476,12 @@ def list_ref_states(
     if status:
         stmt = stmt.where(RefState.status == status)
     if cursor:
-        stmt = stmt.where(tuple_(*order) > tuple_(*_decode_keys(cursor, 2)))
+        stmt = stmt.where(tuple_(*order) > tuple_(*decode_keys(cursor, 2)))
     rows = list(ctx.db.scalars(stmt.order_by(*order).limit(limit + 1)))
     last = rows[limit - 1] if len(rows) > limit else None
     return Page(
         items=[RefStateOut.model_validate(r) for r in rows[:limit]],
-        next_cursor=_encode_keys(last.target_remote_id, last.target_ref) if last else None,
+        next_cursor=encode_keys(last.target_remote_id, last.target_ref) if last else None,
     )
 
 
@@ -527,7 +526,7 @@ def list_changes(
     if target_ref:
         stmt = stmt.where(RefResult.target_ref == target_ref)
     if cursor:
-        stamp, row_id = _decode_cursor(cursor)
+        stamp, row_id = decode_cursor(cursor)
         stmt = stmt.where(
             or_(Run.finished_at < stamp, and_(Run.finished_at == stamp, RefResult.id < row_id))
         )
@@ -538,7 +537,7 @@ def list_changes(
     if len(rows) > limit:
         last_result, last_run = rows[limit - 1]
         if last_run.finished_at is not None:  # results exist only for finished runs
-            next_cursor = _encode_cursor(last_run.finished_at, last_result.id)
+            next_cursor = encode_cursor(last_run.finished_at, last_result.id)
     return Page(
         next_cursor=next_cursor,
         items=[

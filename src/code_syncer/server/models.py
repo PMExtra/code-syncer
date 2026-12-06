@@ -323,6 +323,7 @@ class Run(Base):
         ),
         Index("ix_runs_status_created", "status", "created_at"),
         Index("ix_runs_team_created", "team_id", "created_at"),
+        Index("ix_runs_created", "created_at", "id"),  # /admin/runs (design §5.1)
     )
 
     id: Mapped[str] = _id()

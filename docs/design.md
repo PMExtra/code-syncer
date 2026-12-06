@@ -271,6 +271,7 @@ erDiagram
 | --- | --- | --- | --- | --- | --- |
 | 管理团队、用户、Zone、流向策略、Git 服务器与访问级别、Worker | ✅ | — | — | — | — |
 | 管理团队成员 | ✅ | ✅ | — | — | — |
+| 查看团队成员 | — | ✅ | ✅ | ✅ | ✅ |
 | 管理凭据（只写） | — | ✅ | ✅ | — | — |
 | 管理作业、规则、Webhook、通知 | — | ✅ | ✅ | — | — |
 | 手动触发、取消运行 | — | ✅ | ✅ | ✅ | — |
@@ -278,6 +279,14 @@ erDiagram
 | 查看操作审计 | 全部 | 本团队 | 本团队 | 本团队 | — |
 
 平台管理员如需修改团队配置，需要以成员身份加入该团队（`REQ-TEAM-02`）。
+
+- **成员管理**：所有者只能从已有的平台用户中添加成员（按用户名），不能创建用户；
+  可以授予包括所有者在内的任何角色。所有者的操作不能让团队失去最后一名所有者
+  （降级或移除最后一名所有者返回 `422`）；平台管理员不受此限制，以便修复无人
+  管理的团队。
+- **运行状态元数据**：平台管理员通过 `/admin/runs` 查看全部团队的运行，内容为
+  团队、作业名、状态、错误码与错误摘要、起止时间与 Worker；不包含 Ref 结果、
+  执行日志与作业配置。需要这些信息时，以成员身份加入团队后查看。
 
 ### 5.2 隔离实现
 
@@ -287,7 +296,9 @@ erDiagram
 - 团队级 URL 统一为 `/api/v1/teams/{team}/...`。访问不属于自己的团队或其资源，
   统一返回 `404`。
 - 跨团队引用（例如作业引用其他团队的凭据）在保存时校验，并返回 `422`。
-- 每个团队级接口都 MUST 有越权访问的自动化测试。
+- 每个团队级接口都 MUST 有越权访问的自动化测试。测试按团队路由表枚举
+  `/api/v1/teams/{team}/...` 下的全部接口：没有登记越权与角色测试的新接口会让
+  测试失败。
 
 ### 5.3 访问级别与流向策略
 
@@ -1061,7 +1072,7 @@ Server 的网络相关配置（配置方式见第 17 节）：
 | 范围 | 资源 |
 | --- | --- |
 | 认证 | `/auth/login`、`/auth/logout`、`/auth/password`、`/me` |
-| 平台管理 | `/admin/teams`（含配额）、`/admin/teams/{team}/members`、`/admin/users`、`/admin/zones`、`/admin/zone-flow-policies`、`/admin/git-servers`、`/admin/git-servers/{id}/team-access`、`/admin/workers`、`/admin/audit-logs` |
+| 平台管理 | `/admin/teams`（含配额）、`/admin/teams/{team}/members`、`/admin/runs`、`/admin/users`、`/admin/zones`、`/admin/zone-flow-policies`、`/admin/git-servers`、`/admin/git-servers/{id}/team-access`、`/admin/workers`、`/admin/audit-logs` |
 | 团队 | `/teams/{team}/members`、`/credentials`、`/credential-inspections`、`/git-servers`（含本团队访问级别） |
 | 作业 | `/teams/{team}/jobs`、`/jobs/{id}/webhook`、`/jobs/{id}/revisions` |
 | 触发 | `POST /teams/{team}/jobs/{id}/sync`（可选 `refs`）、`POST /teams/{team}/sync`（批量）、`POST /jobs/{id}/preview` 与 `POST /jobs/{id}/dry-run`（P1） |

@@ -98,6 +98,24 @@ class MemberOut(BaseModel):
     role: RoleName
 
 
+class AdminRunOut(BaseModel):
+    """Run status metadata for platform admins (design §5.1): no results, logs or config."""
+
+    id: str
+    team_id: str
+    team: str  # slug; a deleted team's slug may be in use again
+    team_deleted: bool
+    job_id: str
+    job_name: str
+    status: str
+    error_code: str | None
+    error_message: str | None
+    worker: str | None
+    created_at: datetime
+    started_at: datetime | None
+    finished_at: datetime | None
+
+
 class ZoneIn(BaseModel):
     name: str = Name
     description: str = ""

@@ -2,18 +2,21 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Annotated, Any
 
-from fastapi import APIRouter
-from sqlalchemy import select
+from fastapi import APIRouter, Query
+from sqlalchemy import and_, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from code_syncer.core.outcome import RunStatus
 from code_syncer.server import audit
 from code_syncer.server.deps import AdminAuth, Db
 from code_syncer.server.errors import ApiError, not_found, unprocessable
-from code_syncer.server.models import GitServer, Team, TeamMember, User, Worker, Zone
+from code_syncer.server.models import GitServer, Run, SyncJob, Team, User, Worker, Zone
+from code_syncer.server.paging import decode_cursor, encode_cursor
 from code_syncer.server.schemas import (
+    AdminRunOut,
     GitServerIn,
     GitServerOut,
     MemberIn,
@@ -36,6 +39,7 @@ from code_syncer.server.security import (
     hash_password,
     token_digest,
 )
+from code_syncer.server.services import members as member_service
 
 router = APIRouter(prefix="/api/v1/admin", tags=["admin"])
 
@@ -119,49 +123,83 @@ def _team_by_slug(db: Session, slug: str) -> Team:
 
 @router.get("/teams/{slug}/members")
 def list_members(slug: str, auth: AdminAuth, db: Db) -> Page[MemberOut]:
-    team = _team_by_slug(db, slug)
-    rows = db.execute(
-        select(TeamMember, User)
-        .join(User, User.id == TeamMember.user_id)
-        .where(TeamMember.team_id == team.id)
-        .order_by(User.username)
-    ).all()
-    return Page(
-        items=[
-            MemberOut(user_id=u.id, username=u.username, role=m.role)  # type: ignore[arg-type]
-            for m, u in rows
-        ]
-    )
+    return Page(items=member_service.list_members(db, _team_by_slug(db, slug)))
 
 
 @router.put("/teams/{slug}/members")
 def set_member(slug: str, body: MemberIn, auth: AdminAuth, db: Db) -> MemberOut:
-    team = _team_by_slug(db, slug)
-    user = db.scalars(
-        select(User).where(User.username == body.username, User.deleted_at.is_(None))
-    ).first()
-    if user is None:
-        raise unprocessable("unknown user")
-    member = db.scalars(
-        select(TeamMember).where(TeamMember.team_id == team.id, TeamMember.user_id == user.id)
-    ).first()
-    before = None if member is None else {"role": member.role}
-    if member is None:
-        member = TeamMember(team_id=team.id, user_id=user.id, role=body.role)
-        db.add(member)
-    member.role = body.role
-    audit.record(
+    out = member_service.set_member(
         db,
-        "team.member.set",
-        "team_member",
-        user.id,
+        _team_by_slug(db, slug),
+        body.username,
+        body.role,
         actor_user_id=auth.user.id,
-        team_id=team.id,
-        before=before,
-        after={"username": user.username, "role": body.role},
+        keep_owner=False,
     )
     db.commit()
-    return MemberOut(user_id=user.id, username=user.username, role=body.role)
+    return out
+
+
+@router.delete("/teams/{slug}/members/{user_id}", status_code=204)
+def remove_member(slug: str, user_id: str, auth: AdminAuth, db: Db) -> None:
+    member_service.remove_member(
+        db, _team_by_slug(db, slug), user_id, actor_user_id=auth.user.id, keep_owner=False
+    )
+    db.commit()
+
+
+@router.get("/runs")
+def list_runs(
+    auth: AdminAuth,
+    db: Db,
+    team_id: str | None = None,
+    status: RunStatus | None = None,
+    limit: Annotated[int, Query(ge=1, le=500)] = 50,
+    cursor: str | None = None,
+) -> Page[AdminRunOut]:
+    """Status metadata of every team's runs, for operations (REQ-TEAM-02, design §5.1).
+
+    No ref results, logs or job configuration: those need team membership.
+    Names resolve even for deleted teams, jobs and workers (REQ-AUD-06).
+    """
+    stmt = (
+        select(Run, Team.slug, Team.deleted_at, SyncJob.name, Worker.name)
+        .join(Team, Team.id == Run.team_id)
+        .join(SyncJob, SyncJob.id == Run.job_id)
+        .outerjoin(Worker, Worker.id == Run.worker_id)
+    )
+    if team_id:
+        stmt = stmt.where(Run.team_id == team_id)
+    if status:
+        stmt = stmt.where(Run.status == status)
+    if cursor:
+        stamp, row_id = decode_cursor(cursor)
+        stmt = stmt.where(
+            or_(Run.created_at < stamp, and_(Run.created_at == stamp, Run.id < row_id))
+        )
+    rows = db.execute(stmt.order_by(Run.created_at.desc(), Run.id.desc()).limit(limit + 1)).all()
+    last = rows[limit - 1][0] if len(rows) > limit else None
+    return Page(
+        items=[
+            AdminRunOut(
+                id=run.id,
+                team_id=run.team_id,
+                team=slug,
+                team_deleted=deleted_at is not None,
+                job_id=run.job_id,
+                job_name=job_name,
+                status=run.status,
+                error_code=run.error_code,
+                error_message=run.error_message,
+                worker=worker_name,
+                created_at=run.created_at,
+                started_at=run.started_at,
+                finished_at=run.finished_at,
+            )
+            for run, slug, deleted_at, job_name, worker_name in rows[:limit]
+        ],
+        next_cursor=encode_cursor(last.created_at, last.id) if last else None,
+    )
 
 
 @router.get("/zones")
