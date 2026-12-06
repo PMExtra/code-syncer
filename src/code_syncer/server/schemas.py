@@ -256,6 +256,8 @@ class WorkerOut(OrmModel):
     tls_verify: str | None
     last_seen_at: datetime | None
     version: str | None
+    # Active and seen in the last minute, by the Server's clock (design §11.1).
+    online: bool = False
 
 
 class WorkerCreatedOut(BaseModel):

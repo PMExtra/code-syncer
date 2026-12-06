@@ -54,6 +54,7 @@ async function onCommand(command: string): Promise<void> {
         </el-menu-item>
       </el-menu>
       <div class="spacer" />
+      <RouterLink v-if="session.me?.user.is_platform_admin" :to="{ name: 'admin-teams' }">{{ t("admin.title") }}</RouterLink>
       <el-select
         :model-value="team"
         :aria-label="t('nav.team')"

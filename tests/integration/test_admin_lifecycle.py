@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import threading
 import time
+from datetime import timedelta
 from typing import Any
 
 import pytest
@@ -14,7 +15,16 @@ from sqlalchemy import select
 from code_syncer.core.protocol import PROTOCOL_HEADER, PROTOCOL_VERSION
 from code_syncer.server.api import admin as admin_api
 from code_syncer.server.errors import ApiError
-from code_syncer.server.models import AuditLog, Run, SyncJob, Team, TeamMember, User
+from code_syncer.server.models import (
+    AuditLog,
+    Run,
+    SyncJob,
+    Team,
+    TeamMember,
+    User,
+    Worker,
+    utcnow,
+)
 from code_syncer.server.schemas import JobIn
 from code_syncer.server.services import jobs as job_service
 from code_syncer.server.services import platform as platform_service
@@ -432,3 +442,63 @@ def test_builtin_worker_accepts_its_unchanged_identity(platform: Platform) -> No
     body = {"name": builtin["name"], "zone_ids": [], "max_concurrency": 3}
     out = p.api.call("PATCH", f"{ADMIN}/workers/{builtin['id']}", 200, json=body)
     assert out["max_concurrency"] == 3
+
+
+def test_req_aud_04_git_server_audit_shows_trust_changes_and_skips_no_ops(
+    platform: Platform,
+) -> None:
+    """A replaced CA bundle changes whom workers trust: the audit must show that it
+    changed (by digest, not in full), and a save that changes nothing leaves no record."""
+    p = platform
+    _, server = _zone_and_server(p)
+    base = f"{ADMIN}/git-servers/{server}"
+    p.api.call("PATCH", base, 200, json={"http_url": "https://git.example"})
+    recorded = len(_actions(p, server))
+    p.api.call("PATCH", base, 200, json={"name": "git"})  # as it already is
+    assert len(_actions(p, server)) == recorded
+
+    def trust() -> list[tuple[str | None, str | None]]:
+        with p.app.state.sessionmaker() as db:
+            rows = db.scalars(
+                select(AuditLog)
+                .where(AuditLog.object_id == server, AuditLog.action == "git_server.update")
+                .order_by(AuditLog.created_at, AuditLog.id)
+            ).all()
+            return [
+                ((r.before or {}).get("ca_bundle_sha256"), (r.after or {}).get("ca_bundle_sha256"))
+                for r in rows
+            ]
+
+    p.api.call("PATCH", base, 200, json={"ca_bundle": "first"})
+    p.api.call("PATCH", base, 200, json={"ca_bundle": "second"})
+    p.api.call("PATCH", base, 200, json={"ca_bundle": None})
+    (_, a), (b, c), (d, e) = trust()[-3:]
+    assert a is not None and a == b and c is not None and c != a and c == d and e is None
+    with p.app.state.sessionmaker() as db:
+        logged = db.scalars(select(AuditLog).where(AuditLog.object_id == server)).all()
+        assert not any("first" in str(r.before) + str(r.after) for r in logged)
+
+
+def test_worker_online_state_is_decided_by_the_server(platform: Platform) -> None:
+    """design §11.1, §15.1: active and seen within the last minute, by the Server's clock."""
+    p = platform
+    created = p.api.post(f"{ADMIN}/workers", {"name": "w"}, expect=201)
+    worker, token = created["worker"]["id"], created["token"]
+    assert created["worker"]["online"] is False  # never seen yet
+
+    def online() -> bool:
+        return next(
+            bool(w["online"]) for w in p.api.get(f"{ADMIN}/workers")["items"] if w["id"] == worker
+        )
+
+    _worker_call(p, token, 200)
+    assert online()
+    out = p.api.call("PATCH", f"{ADMIN}/workers/{worker}", 200, json={"status": "paused"})
+    assert out["online"] is False and not online()
+    p.api.call("PATCH", f"{ADMIN}/workers/{worker}", 200, json={"status": "active"})
+    with p.app.state.sessionmaker() as db:
+        row = db.get(Worker, worker)
+        assert row is not None
+        row.last_seen_at = utcnow() - timedelta(seconds=61)
+        db.commit()
+    assert not online()

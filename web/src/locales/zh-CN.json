@@ -254,7 +254,30 @@
       "team_member_remove": "移除成员",
       "team_create": "新建团队",
       "team_update": "修改团队",
-      "team_delete": "删除团队"
+      "team_delete": "删除团队",
+      "user_login": "登录",
+      "user_login_failed": "登录失败",
+      "user_create": "新建用户",
+      "user_update": "修改用户",
+      "user_delete": "删除用户",
+      "user_reset_password": "重置密码",
+      "user_reset_password_cli": "命令行重置密码",
+      "user_change_password": "修改密码",
+      "user_initial_admin": "创建初始管理员",
+      "zone_create": "新建区域",
+      "zone_update": "修改区域",
+      "zone_delete": "删除区域",
+      "zone_flow_policy_set": "设置流向策略",
+      "zone_flow_policy_remove": "移除流向策略",
+      "git_server_create": "添加服务器",
+      "git_server_update": "修改服务器",
+      "git_server_delete": "删除服务器",
+      "git_server_team_access_set": "设置团队访问级别",
+      "git_server_team_access_remove": "恢复默认访问级别",
+      "worker_create": "添加 Worker",
+      "worker_update": "修改 Worker",
+      "worker_delete": "删除 Worker",
+      "worker_rotate_token": "重新生成 Worker Token"
     },
     "objectType": {
       "sync_job": "作业",
@@ -262,7 +285,29 @@
       "webhook": "Webhook",
       "run": "运行",
       "team_member": "成员",
-      "team": "团队"
+      "team": "团队",
+      "user": "用户",
+      "zone": "区域",
+      "zone_flow_policy": "流向策略",
+      "git_server": "Git 服务器",
+      "worker": "Worker"
+    },
+    "flow": {
+      "allow": "允许",
+      "deny": "拒绝"
+    },
+    "provider": {
+      "gitlab": "GitLab",
+      "generic": "通用 Git"
+    },
+    "userStatus": {
+      "active": "正常",
+      "disabled": "已停用"
+    },
+    "workerStatus": {
+      "active": "启用",
+      "paused": "暂停",
+      "disabled": "停用"
     }
   },
   "errors": {
@@ -384,7 +429,6 @@
     "create": "启用 Webhook",
     "secretTitle": "Webhook 密钥",
     "secretOnce": "密钥只显示这一次，请复制到 GitLab 的 Webhook 配置（Secret token）。",
-    "secretDone": "我已保存",
     "unsupported": "源端服务器不支持 Webhook（目前只支持 GitLab）。",
     "originHint": "Server 未配置访问地址（server_url），这里按当前浏览器的地址显示；请确认 GitLab 能访问它。"
   },
@@ -449,10 +493,119 @@
     "system": "系统",
     "object": "对象",
     "before": "变更前",
-    "after": "变更后"
+    "after": "变更后",
+    "team": "团队",
+    "platform": "平台",
+    "scope": "范围",
+    "allScopes": "全部"
   },
   "forbidden": {
     "title": "你在这个团队中没有执行此操作的权限",
     "back": "返回总览"
+  },
+  "secret": {
+    "done": "我已保存"
+  },
+  "admin": {
+    "title": "平台管理",
+    "backToTeams": "返回团队",
+    "createdAt": "创建时间",
+    "status": "状态",
+    "rename": "改名",
+    "deleted": "已删除",
+    "saved": "已保存",
+    "refresh": "刷新",
+    "nav": {
+      "admin-teams": "团队",
+      "admin-users": "用户",
+      "admin-zones": "区域与流向",
+      "admin-servers": "Git 服务器",
+      "admin-workers": "Worker",
+      "admin-runs": "全部运行",
+      "admin-audit": "操作审计"
+    },
+    "teams": {
+      "add": "新建团队",
+      "slug": "标识",
+      "slugHint": "小写字母、数字与 -，创建后不能修改",
+      "name": "名称",
+      "members": "成员",
+      "renameTitle": "修改团队名称",
+      "membersOf": "“{name}”的成员",
+      "deleteConfirm": "删除团队“{name}”？团队的作业将停用，排队中的运行将取消。"
+    },
+    "users": {
+      "add": "新建用户",
+      "editTitle": "修改用户",
+      "displayName": "显示名称",
+      "email": "邮箱",
+      "role": "身份",
+      "admin": "平台管理员",
+      "mustChange": "待改密",
+      "reset": "重置密码",
+      "disabled": "停用",
+      "resetConfirm": "重置“{name}”的密码？旧密码立即失效，用户下次登录后需要修改密码。",
+      "deleteConfirm": "删除用户“{name}”？该用户的会话与团队成员身份将一并删除。",
+      "passwordHint": "保存后生成初始密码，只显示一次；用户首次登录后需要修改密码。",
+      "passwordTitle": "“{name}”的密码",
+      "passwordOnce": "密码只显示这一次，请通过安全的方式交给用户。"
+    },
+    "zones": {
+      "add": "新建区域",
+      "editTitle": "修改区域",
+      "name": "名称",
+      "description": "说明",
+      "flows": "流向策略",
+      "flowsHint": "代码能否从源区域流向目标区域。未设置时，同一区域内允许，跨区域拒绝。",
+      "sourceTarget": "源区域 \\ 目标区域",
+      "default": "默认（{policy}）",
+      "deleteConfirm": "删除区域“{name}”？引用它的流向策略会一并删除。"
+    },
+    "servers": {
+      "add": "添加服务器",
+      "editTitle": "修改服务器",
+      "name": "名称",
+      "provider": "类型",
+      "url": "HTTPS 地址",
+      "zone": "区域",
+      "defaultAccess": "默认访问级别",
+      "teamAccess": "团队访问",
+      "ca": "CA 证书",
+      "caHint": "可选：服务器使用私有 CA 时粘贴 PEM 证书",
+      "caKeep": "留空则保留当前证书",
+      "caClear": "移除当前证书（如有）",
+      "needZone": "请先在“区域与流向”中创建网络区域。",
+      "accessOf": "“{name}”的团队访问级别",
+      "accessHint": "未单独设置的团队使用默认访问级别：{access}。",
+      "noOverride": "没有单独设置的团队",
+      "access": "访问级别",
+      "useDefault": "恢复默认",
+      "chooseTeam": "选择团队",
+      "override": "单独设置",
+      "deleteConfirm": "删除服务器“{name}”？"
+    },
+    "workers": {
+      "add": "添加 Worker",
+      "editTitle": "修改 Worker",
+      "name": "名称",
+      "builtin": "内置",
+      "online": "在线",
+      "offline": "离线",
+      "zones": "覆盖区域",
+      "allZones": "全部区域",
+      "noZone": "未覆盖任何区域",
+      "concurrency": "并发",
+      "lastSeen": "最近访问",
+      "version": "版本",
+      "tls": "TLS 校验",
+      "rotate": "重新生成 Token",
+      "rotateConfirm": "为“{name}”重新生成 Token？旧 Token 立即失效，需要更新 Worker 的配置。",
+      "deleteConfirm": "删除 Worker“{name}”？Token 立即失效，它正在执行的运行会在租约过期后由其他 Worker 重试。",
+      "tokenTitle": "“{name}”的 Token",
+      "tokenOnce": "Token 只显示这一次，请配置到 Worker 上。"
+    },
+    "runs": {
+      "deleted": "已删除"
+    }
   }
 }

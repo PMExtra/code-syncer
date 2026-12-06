@@ -4,6 +4,7 @@ import { onMounted, ref } from "vue";
 import { useI18n } from "vue-i18n";
 
 import { ApiError } from "@/api/client";
+import SecretOnceDialog from "@/components/SecretOnceDialog.vue";
 import { api } from "@/api/endpoints";
 import type { Webhook, WebhookSecret } from "@/api/types";
 import { dateTime } from "@/format";
@@ -104,13 +105,7 @@ onMounted(async () => {
       <el-button v-if="canEdit && supported" type="primary" :loading="busy" @click="create">{{ t("webhook.create") }}</el-button>
     </el-empty>
 
-    <el-dialog :model-value="secret !== null" :title="t('webhook.secretTitle')" width="520px" @close="secret = null">
-      <el-alert type="warning" :closable="false" :title="t('webhook.secretOnce')" class="block" />
-      <el-input :model-value="secret ?? ''" readonly class="mono" />
-      <template #footer>
-        <el-button type="primary" @click="secret = null">{{ t("webhook.secretDone") }}</el-button>
-      </template>
-    </el-dialog>
+    <SecretOnceDialog :title="t('webhook.secretTitle')" :note="t('webhook.secretOnce')" :secret="secret" @close="secret = null" />
   </div>
 </template>
 

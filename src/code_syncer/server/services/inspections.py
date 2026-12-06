@@ -153,6 +153,16 @@ store = TaskStore()
 # ---- creating ---------------------------------------------------------------
 
 
+def is_online(worker: Worker) -> bool:
+    """Active and in touch with the Server within the last ``ONLINE_SECONDS``."""
+    return (
+        worker.deleted_at is None
+        and worker.status == "active"
+        and worker.last_seen_at is not None
+        and worker.last_seen_at >= utcnow() - timedelta(seconds=ONLINE_SECONDS)
+    )
+
+
 def _online_worker(db: Session, zone_id: str) -> bool:
     since = utcnow() - timedelta(seconds=ONLINE_SECONDS)
     workers = db.scalars(

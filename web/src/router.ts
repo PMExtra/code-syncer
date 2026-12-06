@@ -6,6 +6,7 @@ import { useSession } from "@/stores/session";
 declare module "vue-router" {
   interface RouteMeta {
     public?: boolean;
+    admin?: boolean; // platform administrators only
     role?: Role; // the least role in the team that the page is for
   }
 }
@@ -46,6 +47,21 @@ const routes: RouteRecordRaw[] = [
     ],
   },
   {
+    path: "/admin",
+    component: () => import("@/components/AdminLayout.vue"),
+    meta: { admin: true },
+    children: [
+      { path: "", redirect: { name: "admin-teams" } },
+      { path: "teams", name: "admin-teams", component: () => import("@/views/admin/TeamsView.vue") },
+      { path: "users", name: "admin-users", component: () => import("@/views/admin/UsersView.vue") },
+      { path: "zones", name: "admin-zones", component: () => import("@/views/admin/ZonesView.vue") },
+      { path: "git-servers", name: "admin-servers", component: () => import("@/views/admin/ServersView.vue") },
+      { path: "workers", name: "admin-workers", component: () => import("@/views/admin/WorkersView.vue") },
+      { path: "runs", name: "admin-runs", component: () => import("@/views/admin/RunsView.vue") },
+      { path: "audit", name: "admin-audit", component: () => import("@/views/admin/AuditView.vue") },
+    ],
+  },
+  {
     path: "/:pathMatch(.*)*",
     name: "not-found",
     component: () => import("@/views/NotFoundView.vue"),
@@ -71,6 +87,10 @@ router.beforeEach(async (to) => {
     return { name: "login", query: to.fullPath === "/" ? {} : { redirect: to.fullPath } };
   }
   if (session.mustChangePassword) return to.name === "password" ? true : { name: "password" };
+  // The admin pages look absent to everyone else, as unknown pages do.
+  if (to.meta.admin && !session.me?.user.is_platform_admin) {
+    return { name: "not-found", params: { pathMatch: to.path.slice(1).split("/") } };
+  }
   const slug = to.params.team;
   if (typeof slug === "string") {
     const known = () => session.teams.some((t) => t.slug === slug);

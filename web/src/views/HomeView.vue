@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { onMounted } from "vue";
 import { useI18n } from "vue-i18n";
-import { useRouter } from "vue-router";
+import { RouterLink, useRouter } from "vue-router";
 
 import { useSession } from "@/stores/session";
 
@@ -23,6 +23,9 @@ onMounted(() => {
 <template>
   <div class="page">
     <el-empty v-if="session.teams.length === 0" :description="t('home.noTeam')">
+      <RouterLink v-if="session.me?.user.is_platform_admin" :to="{ name: 'admin-teams' }" class="el-button el-button--primary">
+        {{ t("admin.title") }}
+      </RouterLink>
       <el-button @click="logout">{{ t("nav.logout") }}</el-button>
     </el-empty>
   </div>

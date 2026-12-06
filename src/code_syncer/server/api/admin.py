@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Query
@@ -64,6 +65,7 @@ from code_syncer.server.security import (
     token_digest,
 )
 from code_syncer.server.services import audit_query, platform
+from code_syncer.server.services import inspections as inspection_service
 from code_syncer.server.services import members as member_service
 from code_syncer.server.services.audit_query import AuditFilter
 
@@ -222,16 +224,18 @@ def update_team(slug: str, body: TeamUpdate, auth: AdminAuth, db: Db) -> TeamOut
     team = _team_by_slug(db, slug)
     before = {"slug": team.slug, "name": team.name}
     _patch(team, body.model_dump(exclude_unset=True))
-    audit.record(
-        db,
-        "team.update",
-        "team",
-        team.id,
-        actor_user_id=auth.user.id,
-        team_id=team.id,
-        before=before,
-        after={"slug": team.slug, "name": team.name},
-    )
+    after = {"slug": team.slug, "name": team.name}
+    if after != before:
+        audit.record(
+            db,
+            "team.update",
+            "team",
+            team.id,
+            actor_user_id=auth.user.id,
+            team_id=team.id,
+            before=before,
+            after=after,
+        )
     db.commit()
     return TeamOut.model_validate(team)
 
@@ -346,15 +350,17 @@ def update_zone(zone_id: str, body: ZoneUpdate, auth: AdminAuth, db: Db) -> Zone
     zone: Zone = _live(db, Zone, zone_id, "zone")
     before = ZoneOut.model_validate(zone).model_dump()
     _patch(zone, body.model_dump(exclude_unset=True))
-    audit.record(
-        db,
-        "zone.update",
-        "zone",
-        zone.id,
-        actor_user_id=auth.user.id,
-        before=before,
-        after=ZoneOut.model_validate(zone).model_dump(),
-    )
+    after = ZoneOut.model_validate(zone).model_dump()
+    if after != before:
+        audit.record(
+            db,
+            "zone.update",
+            "zone",
+            zone.id,
+            actor_user_id=auth.user.id,
+            before=before,
+            after=after,
+        )
     _commit_unique(db, "zone")
     return ZoneOut.model_validate(zone)
 
@@ -371,6 +377,19 @@ def list_git_servers(auth: AdminAuth, db: Db) -> Page[GitServerOut]:
         select(GitServer).where(GitServer.deleted_at.is_(None)).order_by(GitServer.name)
     )
     return Page(items=[GitServerOut.model_validate(s) for s in rows])
+
+
+def _git_server_audit(server: GitServer) -> dict[str, Any]:
+    """What the audit keeps of a server. The CA bundle and known hosts decide whom
+    workers trust, so a change to them must show: by digest, not in full."""
+    return GitServerOut.model_validate(server).model_dump() | {
+        "ca_bundle_sha256": _digest(server.ca_bundle),
+        "ssh_known_hosts_sha256": _digest(server.ssh_known_hosts),
+    }
+
+
+def _digest(text: str | None) -> str | None:
+    return hashlib.sha256(text.encode()).hexdigest() if text else None
 
 
 def _check_git_server(db: Db, body: GitServerIn) -> None:
@@ -400,7 +419,7 @@ def create_git_server(body: GitServerIn, auth: AdminAuth, db: Db) -> GitServerOu
         "git_server",
         server.id,
         actor_user_id=auth.user.id,
-        after=GitServerOut.model_validate(server).model_dump(),
+        after=_git_server_audit(server),
     )
     db.commit()
     return GitServerOut.model_validate(server)
@@ -411,22 +430,24 @@ def update_git_server(
     server_id: str, body: GitServerUpdate, auth: AdminAuth, db: Db
 ) -> GitServerOut:
     server: GitServer = _live(db, GitServer, server_id, "git server")
-    before = GitServerOut.model_validate(server).model_dump()
+    before = _git_server_audit(server)
     fields = body.model_dump(exclude_unset=True)
     nullable = frozenset({"http_url", "ssh_url", "ca_bundle", "ssh_known_hosts"})
     _reject_nulls(fields, nullable)
     current = {name: getattr(server, name) for name in GitServerIn.model_fields}
     _check_git_server(db, GitServerIn.model_validate(current | fields))  # as it will be
     _patch(server, fields, nullable)
-    audit.record(
-        db,
-        "git_server.update",
-        "git_server",
-        server.id,
-        actor_user_id=auth.user.id,
-        before=before,
-        after=GitServerOut.model_validate(server).model_dump(),
-    )
+    after = _git_server_audit(server)
+    if after != before:
+        audit.record(
+            db,
+            "git_server.update",
+            "git_server",
+            server.id,
+            actor_user_id=auth.user.id,
+            before=before,
+            after=after,
+        )
     _commit_unique(db, "git server")
     return GitServerOut.model_validate(server)
 
@@ -582,7 +603,15 @@ def remove_flow_policy(policy_id: str, auth: AdminAuth, db: Db) -> None:
 @router.get("/workers")
 def list_workers(auth: AdminAuth, db: Db) -> Page[WorkerOut]:
     rows = db.scalars(select(Worker).where(Worker.deleted_at.is_(None)).order_by(Worker.name))
-    return Page(items=[WorkerOut.model_validate(w) for w in rows])
+    return Page(items=[_worker_out(w) for w in rows])
+
+
+def _worker_out(worker: Worker) -> WorkerOut:
+    """With the online state as the Server sees it (design §11.1): the browser's clock
+    need not agree with the Server's."""
+    out = WorkerOut.model_validate(worker)
+    out.online = inspection_service.is_online(worker)
+    return out
 
 
 def _lock_zones(db: Db, zone_ids: list[str]) -> None:
@@ -622,7 +651,7 @@ def create_worker(body: WorkerIn, auth: AdminAuth, db: Db) -> WorkerCreatedOut:
         after={"name": worker.name, "zones": worker.zones},
     )
     db.commit()
-    return WorkerCreatedOut(worker=WorkerOut.model_validate(worker), token=token)
+    return WorkerCreatedOut(worker=_worker_out(worker), token=token)
 
 
 @router.patch("/workers/{worker_id}")
@@ -641,17 +670,19 @@ def update_worker(worker_id: str, body: WorkerUpdate, auth: AdminAuth, db: Db) -
         _lock_zones(db, zone_ids)
         worker.zones = sorted(set(zone_ids))
     _patch(worker, fields)
-    audit.record(
-        db,
-        "worker.update",
-        "worker",
-        worker.id,
-        actor_user_id=auth.user.id,
-        before=before,
-        after=_worker_audit(worker),
-    )
+    after = _worker_audit(worker)
+    if after != before:
+        audit.record(
+            db,
+            "worker.update",
+            "worker",
+            worker.id,
+            actor_user_id=auth.user.id,
+            before=before,
+            after=after,
+        )
     _commit_unique(db, "worker")
-    return WorkerOut.model_validate(worker)
+    return _worker_out(worker)
 
 
 @router.post("/workers/{worker_id}/token")
