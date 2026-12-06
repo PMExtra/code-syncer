@@ -179,6 +179,42 @@ class GitServerOut(OrmModel):
     default_access: str
 
 
+class TeamGitServerOut(BaseModel):
+    """A server as a team sees it: hidden ones are left out (design §5.3)."""
+
+    id: str
+    name: str
+    provider: str
+    http_url: str | None
+    ssh_url: str | None
+    zone_id: str
+    access: Access
+
+
+class TeamAccessIn(BaseModel):
+    team: str = Slug  # team slug
+    access: Access
+
+
+class TeamAccessOut(BaseModel):
+    team_id: str
+    team: str
+    access: Access
+
+
+class FlowPolicyIn(BaseModel):
+    source_zone_id: str
+    target_zone_id: str
+    policy: Literal["allow", "deny"]  # approval is P1 (REQ-ZONE-02)
+
+
+class FlowPolicyOut(OrmModel):
+    id: str
+    source_zone_id: str
+    target_zone_id: str
+    policy: str
+
+
 class WorkerIn(BaseModel):
     name: str = Name
     zone_ids: list[str] = []
@@ -246,6 +282,8 @@ class CredentialOut(OrmModel):
     last_error: str | None
     expires_at: datetime | None
     created_at: datetime
+    # False while the team's access to the server is below read (ADR-0019).
+    usable: bool = True
 
 
 # ---- jobs -----------------------------------------------------------------

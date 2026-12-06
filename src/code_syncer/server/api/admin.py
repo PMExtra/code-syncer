@@ -13,10 +13,22 @@ from code_syncer.core.outcome import RunStatus
 from code_syncer.server import audit
 from code_syncer.server.deps import AdminAuth, Db
 from code_syncer.server.errors import ApiError, not_found, unprocessable
-from code_syncer.server.models import GitServer, Run, SyncJob, Team, User, Worker, Zone
+from code_syncer.server.models import (
+    GitServer,
+    GitServerTeamAccess,
+    Run,
+    SyncJob,
+    Team,
+    User,
+    Worker,
+    Zone,
+    ZoneFlowPolicy,
+)
 from code_syncer.server.paging import decode_cursor, encode_cursor
 from code_syncer.server.schemas import (
     AdminRunOut,
+    FlowPolicyIn,
+    FlowPolicyOut,
     GitServerIn,
     GitServerOut,
     GitServerUpdate,
@@ -24,6 +36,8 @@ from code_syncer.server.schemas import (
     MemberOut,
     Page,
     PasswordResetOut,
+    TeamAccessIn,
+    TeamAccessOut,
     TeamIn,
     TeamOut,
     TeamUpdate,
@@ -417,6 +431,147 @@ def update_git_server(
 def delete_git_server(server_id: str, auth: AdminAuth, db: Db) -> None:
     server = _live(db, GitServer, server_id, "git server")
     platform.delete_git_server(db, server, actor_user_id=auth.user.id)
+    db.commit()
+
+
+# ---- access levels and flow policies (design §5.3) ---------------------------------
+
+
+@router.get("/git-servers/{server_id}/team-access")
+def list_team_access(server_id: str, auth: AdminAuth, db: Db) -> Page[TeamAccessOut]:
+    server: GitServer = _live(db, GitServer, server_id, "git server")
+    rows = db.execute(
+        select(GitServerTeamAccess, Team.slug)
+        .join(Team, Team.id == GitServerTeamAccess.team_id)
+        .where(GitServerTeamAccess.git_server_id == server.id, Team.deleted_at.is_(None))
+        .order_by(Team.slug)
+    ).all()
+    return Page(
+        items=[
+            TeamAccessOut(team_id=a.team_id, team=slug, access=a.access)  # type: ignore[arg-type]
+            for a, slug in rows
+        ]
+    )
+
+
+@router.put("/git-servers/{server_id}/team-access")
+def set_team_access(server_id: str, body: TeamAccessIn, auth: AdminAuth, db: Db) -> TeamAccessOut:
+    """Override the server's default access for one team (REQ-SRV-04)."""
+    server: GitServer = _live(db, GitServer, server_id, "git server")
+    team = _team_by_slug(db, body.team)
+    row = db.scalars(
+        select(GitServerTeamAccess).where(
+            GitServerTeamAccess.git_server_id == server.id, GitServerTeamAccess.team_id == team.id
+        )
+    ).first()
+    before = None if row is None else {"team": team.slug, "access": row.access}
+    if row is None:
+        row = GitServerTeamAccess(git_server_id=server.id, team_id=team.id, access=body.access)
+        db.add(row)
+    row.access = body.access
+    audit.record(
+        db,
+        "git_server.team_access.set",
+        "git_server",
+        server.id,
+        actor_user_id=auth.user.id,
+        team_id=team.id,
+        before=before,
+        after={"team": team.slug, "access": body.access},
+    )
+    _commit_unique(db, "access override")
+    return TeamAccessOut(team_id=team.id, team=team.slug, access=body.access)
+
+
+@router.delete("/git-servers/{server_id}/team-access/{team_id}", status_code=204)
+def remove_team_access(server_id: str, team_id: str, auth: AdminAuth, db: Db) -> None:
+    """Back to the server's default access for that team."""
+    server: GitServer = _live(db, GitServer, server_id, "git server")
+    row = db.scalars(
+        select(GitServerTeamAccess).where(
+            GitServerTeamAccess.git_server_id == server.id, GitServerTeamAccess.team_id == team_id
+        )
+    ).first()
+    if row is None:
+        raise not_found("access override")
+    db.delete(row)
+    audit.record(
+        db,
+        "git_server.team_access.remove",
+        "git_server",
+        server.id,
+        actor_user_id=auth.user.id,
+        team_id=team_id,
+        before={"access": row.access},
+    )
+    db.commit()
+
+
+@router.get("/zone-flow-policies")
+def list_flow_policies(auth: AdminAuth, db: Db) -> Page[FlowPolicyOut]:
+    rows = db.scalars(
+        select(ZoneFlowPolicy).order_by(
+            ZoneFlowPolicy.source_zone_id, ZoneFlowPolicy.target_zone_id
+        )
+    )
+    return Page(items=[FlowPolicyOut.model_validate(r) for r in rows])
+
+
+@router.put("/zone-flow-policies")
+def set_flow_policy(body: FlowPolicyIn, auth: AdminAuth, db: Db) -> FlowPolicyOut:
+    """Allow or deny one source zone -> target zone direction (REQ-ZONE-01)."""
+    for zone_id in sorted({body.source_zone_id, body.target_zone_id}):
+        # Locked so that the zone cannot be deleted before this policy commits.
+        if not platform.lock_live(db, Zone, zone_id):
+            raise not_found("zone")
+    row = db.scalars(
+        select(ZoneFlowPolicy).where(
+            ZoneFlowPolicy.source_zone_id == body.source_zone_id,
+            ZoneFlowPolicy.target_zone_id == body.target_zone_id,
+        )
+    ).first()
+    before = None if row is None else {"policy": row.policy}
+    if row is None:
+        row = ZoneFlowPolicy(
+            source_zone_id=body.source_zone_id,
+            target_zone_id=body.target_zone_id,
+            policy=body.policy,
+        )
+        db.add(row)
+    row.policy = body.policy
+    db.flush()
+    audit.record(
+        db,
+        "zone_flow_policy.set",
+        "zone_flow_policy",
+        row.id,
+        actor_user_id=auth.user.id,
+        before=before,
+        after=body.model_dump(),
+    )
+    _commit_unique(db, "flow policy")
+    return FlowPolicyOut.model_validate(row)
+
+
+@router.delete("/zone-flow-policies/{policy_id}", status_code=204)
+def remove_flow_policy(policy_id: str, auth: AdminAuth, db: Db) -> None:
+    """Back to the default: allowed within a zone, denied across zones."""
+    row = db.get(ZoneFlowPolicy, policy_id)
+    if row is None:
+        raise not_found("flow policy")
+    db.delete(row)
+    audit.record(
+        db,
+        "zone_flow_policy.remove",
+        "zone_flow_policy",
+        row.id,
+        actor_user_id=auth.user.id,
+        before={
+            "source_zone_id": row.source_zone_id,
+            "target_zone_id": row.target_zone_id,
+            "policy": row.policy,
+        },
+    )
     db.commit()
 
 

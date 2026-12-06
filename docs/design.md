@@ -312,7 +312,7 @@ erDiagram
 
 ### 5.3 访问级别与流向策略
 
-（`REQ-SRV-04`、`REQ-ZONE-01`）
+（`REQ-SRV-04`、`REQ-ZONE-01`、`ADR-0010`、`ADR-0019`）
 
 有效访问级别：存在 `GitServerTeamAccess(server, team)` 时取其值，
 否则取 `GitServer.default_access`。
@@ -327,12 +327,25 @@ erDiagram
 流向判定：源区域与目标区域相同且未配置策略时为 `allow`；跨区域且未配置时为
 `deny`；否则取 `ZoneFlowPolicy.policy`。
 
-作业中每一对"源仓库 → 目标仓库"必须同时满足：
+作业中每个启用的远程仓库与每一对"源仓库 → 目标仓库"必须满足：
 
 ```text
-access(team, target.server) = write
+access(team, source.server) ∈ {read, write}
+AND access(team, target.server) = write
 AND flow(source.server.zone, target.server.zone) = allow
 ```
+
+凭据所属服务器与远程仓库的服务器相同，因此上式同时约束了凭据所在的服务器。
+停用的远程仓库不参与判定。
+
+- 团队可见的服务器列表（`/teams/{team}/git-servers`）不含 `hidden` 的服务器，
+  每项带本团队的有效访问级别。
+- 创建凭据要求服务器访问级别至少为 `read`；对 `hidden` 的服务器返回与服务器
+  不存在相同的 `422`。访问级别降到 `read` 以下后，已有凭据仍然列出，标记为
+  不可用（`usable = false`），可以删除。
+- 平台管理员通过 `/admin/git-servers/{id}/team-access` 为团队设置或移除覆盖值，
+  通过 `/admin/zone-flow-policies` 设置或移除区域对的策略；M2 只接受
+  `allow` / `deny`。区域被删除时，引用它的流向策略一并删除。
 
 两个判定函数都放在 `core` 中，并在两个时点执行：
 

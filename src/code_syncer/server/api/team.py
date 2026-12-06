@@ -12,6 +12,7 @@ from sqlalchemy.exc import IntegrityError
 
 from code_syncer.core.outcome import RunStatus
 from code_syncer.core.plan import CHANGE_ACTIONS, ItemStatus
+from code_syncer.core.policy import Access
 from code_syncer.core.refs import is_valid_ref_name
 from code_syncer.server import audit
 from code_syncer.server.deps import Ctx, LogsDep, VaultDep
@@ -37,7 +38,6 @@ from code_syncer.server.schemas import (
     CredentialIn,
     CredentialOut,
     CredentialUpdate,
-    GitServerOut,
     JobIn,
     JobOut,
     JobSaveOut,
@@ -52,11 +52,12 @@ from code_syncer.server.schemas import (
     RunOut,
     SyncIn,
     SyncOut,
+    TeamGitServerOut,
     TriggerOut,
 )
 from code_syncer.server.services import jobs as job_service
 from code_syncer.server.services import members as member_service
-from code_syncer.server.services import platform
+from code_syncer.server.services import platform, policy
 from code_syncer.server.services import runs as run_service
 from code_syncer.server.team_scope import Role, TeamContext
 
@@ -96,12 +97,29 @@ def remove_member(user_id: str, ctx: Ctx) -> None:
 
 
 @router.get("/git-servers")
-def list_git_servers(ctx: Ctx) -> Page[GitServerOut]:
-    # Access levels are enforced from M2 (REQ-SRV-04); M1 lists every server.
-    rows = ctx.db.scalars(
-        select(GitServer).where(GitServer.deleted_at.is_(None)).order_by(GitServer.name)
+def list_git_servers(ctx: Ctx) -> Page[TeamGitServerOut]:
+    """Servers this team may see, each with its access level (design §5.3)."""
+    rows = list(
+        ctx.db.scalars(
+            select(GitServer).where(GitServer.deleted_at.is_(None)).order_by(GitServer.name)
+        )
     )
-    return Page(items=[GitServerOut.model_validate(s) for s in rows])
+    access = policy.team_access(ctx.db, ctx.team_id, rows)
+    return Page(
+        items=[
+            TeamGitServerOut(
+                id=s.id,
+                name=s.name,
+                provider=s.provider,
+                http_url=s.http_url,
+                ssh_url=s.ssh_url,
+                zone_id=s.zone_id,
+                access=access[s.id].label,  # type: ignore[arg-type]
+            )
+            for s in rows
+            if access[s.id] > Access.HIDDEN
+        ]
+    )
 
 
 # ---- credentials ----------------------------------------------------------
@@ -117,23 +135,48 @@ def _credential_audit(cred: Credential) -> dict[str, object]:
     }
 
 
+def _credentials_out(ctx: TeamContext, creds: list[Credential]) -> list[CredentialOut]:
+    servers = ctx.db.scalars(
+        select(GitServer).where(GitServer.id.in_({c.git_server_id for c in creds}))
+    )
+    access = policy.team_access(ctx.db, ctx.team_id, servers)
+    out = []
+    for cred in creds:
+        item = CredentialOut.model_validate(cred)
+        item.usable = access.get(cred.git_server_id, Access.HIDDEN) >= Access.READ
+        out.append(item)
+    return out
+
+
 @router.get("/credentials")
 def list_credentials(ctx: Ctx) -> Page[CredentialOut]:
-    rows = ctx.db.scalars(ctx.select(Credential).order_by(Credential.name))
-    return Page(items=[CredentialOut.model_validate(c) for c in rows])
+    rows = list(ctx.db.scalars(ctx.select(Credential).order_by(Credential.name)))
+    return Page(items=_credentials_out(ctx, rows))
 
 
 @router.get("/credentials/{credential_id}")
 def get_credential(credential_id: str, ctx: Ctx) -> CredentialOut:
-    return CredentialOut.model_validate(ctx.get(Credential, credential_id, "credential"))
+    return _credentials_out(ctx, [ctx.get(Credential, credential_id, "credential")])[0]
 
 
 @router.post("/credentials", status_code=201)
 def create_credential(body: CredentialIn, ctx: Ctx, vault: VaultDep) -> CredentialOut:
     ctx.require(Role.MAINTAINER)
     # Locked so that the server cannot be deleted before this credential commits.
-    if not platform.lock_live(ctx.db, GitServer, body.git_server_id):
-        raise unprocessable("unknown git server")
+    server = (
+        ctx.db.get(GitServer, body.git_server_id)
+        if platform.lock_live(ctx.db, GitServer, body.git_server_id)
+        else None
+    )
+    level = (
+        policy.team_access(ctx.db, ctx.team_id, [server]).get(server.id, Access.HIDDEN)
+        if server is not None
+        else Access.HIDDEN
+    )
+    if level == Access.HIDDEN:
+        raise unprocessable("unknown git server")  # hidden looks absent (ADR-0019)
+    if level < Access.READ:
+        raise unprocessable(f"the team has {level.label} access to this git server; read needed")
     if body.kind not in job_service.SUPPORTED_CREDENTIAL_KINDS:
         raise unprocessable(f"credential kind {body.kind} is not supported yet")
     cred = Credential(
@@ -162,7 +205,7 @@ def create_credential(body: CredentialIn, ctx: Ctx, vault: VaultDep) -> Credenti
         after=_credential_audit(cred),
     )
     ctx.db.commit()
-    return CredentialOut.model_validate(cred)
+    return _credentials_out(ctx, [cred])[0]
 
 
 @router.patch("/credentials/{credential_id}")
@@ -203,7 +246,7 @@ def update_credential(
         after=after,
     )
     ctx.db.commit()
-    return CredentialOut.model_validate(cred)
+    return _credentials_out(ctx, [cred])[0]
 
 
 @router.delete("/credentials/{credential_id}", status_code=204)

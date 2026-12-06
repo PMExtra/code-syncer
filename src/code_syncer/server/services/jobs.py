@@ -12,6 +12,7 @@ from typing import Any
 from sqlalchemy import func, select, update
 from sqlalchemy.orm.attributes import set_committed_value
 
+from code_syncer.core.policy import Access
 from code_syncer.core.protocol import RuleSpec
 from code_syncer.core.refs import PatternError
 from code_syncer.core.rules import (
@@ -34,7 +35,7 @@ from code_syncer.server.models import (
     utcnow,
 )
 from code_syncer.server.schemas import JobIn, JobOut, RemoteOut, RuleOut
-from code_syncer.server.services import platform
+from code_syncer.server.services import platform, policy
 from code_syncer.server.services import runs as run_service
 from code_syncer.server.team_scope import TeamContext
 
@@ -64,7 +65,12 @@ def _validate(ctx: TeamContext, data: JobIn) -> dict[str, str]:
     seen: dict[tuple[str, str], str] = {}
     for remote in data.remotes:
         server = ctx.db.get(GitServer, remote.git_server_id)
-        if server is None or server.deleted_at is not None:
+        if (
+            server is None
+            or policy.team_access(ctx.db, ctx.team_id, [server]).get(server.id, Access.HIDDEN)
+            == Access.HIDDEN
+        ):
+            # Deleted, or hidden from this team: either way absent (ADR-0019).
             raise unprocessable("unknown git server", remote=remote.name)
         if not server.http_url:
             raise unprocessable("git server has no HTTPS URL", remote=remote.name)
@@ -86,6 +92,17 @@ def _validate(ctx: TeamContext, data: JobIn) -> dict[str, str]:
             )
         seen[key] = remote.name
         paths[remote.name] = path
+    violations = policy.check_remotes(
+        ctx.db, ctx.team_id, [remote.model_dump() for remote in data.remotes]
+    )
+    if violations:
+        # Every pair that fails and why (design §5.3), the first one as the message.
+        raise unprocessable(
+            violations[0].message,
+            violations=[
+                {"remote": v.remote, "source": v.source, "message": v.message} for v in violations
+            ],
+        )
 
     target_names = {remote.name for remote in data.remotes if remote.role == "target"}
     if data.mode == "mirror":

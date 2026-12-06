@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from sqlalchemy import delete, func, select, update
+from sqlalchemy import delete, func, or_, select, update
 from sqlalchemy.orm import Session
 
 from code_syncer.core.errors import ErrorCode
@@ -29,6 +29,7 @@ from code_syncer.server.models import (
     UserSession,
     Worker,
     Zone,
+    ZoneFlowPolicy,
     utcnow,
 )
 
@@ -162,8 +163,22 @@ def delete_zone(db: Session, zone: Zone, *, actor_user_id: str) -> None:
     if any(zone.id in (w.zones or []) for w in workers):
         raise unprocessable("zone still has workers")
     zone.deleted_at = utcnow()
+    # Its flow policies would never apply again; a new zone of the same name gets a new id.
+    touches = or_(
+        ZoneFlowPolicy.source_zone_id == zone.id, ZoneFlowPolicy.target_zone_id == zone.id
+    )
+    policies = [
+        {"source_zone_id": r.source_zone_id, "target_zone_id": r.target_zone_id, "policy": r.policy}
+        for r in db.scalars(select(ZoneFlowPolicy).where(touches).order_by(ZoneFlowPolicy.id))
+    ]
+    db.execute(delete(ZoneFlowPolicy).where(touches))
     audit.record(
-        db, "zone.delete", "zone", zone.id, actor_user_id=actor_user_id, before={"name": zone.name}
+        db,
+        "zone.delete",
+        "zone",
+        zone.id,
+        actor_user_id=actor_user_id,
+        before={"name": zone.name, "flow_policies": policies},
     )
 
 

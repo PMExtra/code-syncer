@@ -14,6 +14,7 @@ from sqlalchemy.orm import Session
 from code_syncer.core.errors import ErrorCode
 from code_syncer.core.outcome import RunStatus, decide_retry, has_changes, merge_scope, run_outcome
 from code_syncer.core.plan import CHANGE_ACTIONS, ItemStatus, PlanItem
+from code_syncer.core.policy import Remote, Violation, check, effective_access
 from code_syncer.core.protocol import (
     CredentialSpec,
     LeaseResponse,
@@ -38,6 +39,7 @@ from code_syncer.server.models import (
     utcnow,
 )
 from code_syncer.server.security import constant_time_equals, generate_token, token_digest
+from code_syncer.server.services import policy as policy_service
 
 if TYPE_CHECKING:
     from code_syncer.server.config import Settings
@@ -311,6 +313,8 @@ class _ServerRow:
     http_url: str | None
     ca_bundle: str | None
     zone_id: str
+    default_access: str
+    deleted: bool
 
 
 @dataclass
@@ -324,6 +328,8 @@ class _ClaimContext:
     jobs: dict[str, _JobRow]
     revisions: dict[str, _RevisionRow]
     servers: dict[str, _ServerRow]
+    overrides: dict[tuple[str, str], str]  # (team id, server id) -> access
+    flows: dict[tuple[str, str], str]  # (source zone, target zone) -> policy
 
     @classmethod
     def load(cls, db: Session, candidates: list[_Candidate]) -> _ClaimContext:
@@ -353,7 +359,14 @@ class _ClaimContext:
                 continue  # a malformed snapshot fails its own candidate, not the page
         servers = {
             row.id: _ServerRow(
-                row.id, row.name, row.provider, row.http_url, row.ca_bundle, row.zone_id
+                row.id,
+                row.name,
+                row.provider,
+                row.http_url,
+                row.ca_bundle,
+                row.zone_id,
+                row.default_access,
+                row.deleted_at is not None,
             )
             for row in db.execute(
                 select(
@@ -363,11 +376,31 @@ class _ClaimContext:
                     GitServer.http_url,
                     GitServer.ca_bundle,
                     GitServer.zone_id,
+                    GitServer.default_access,
+                    GitServer.deleted_at,
                 ).where(GitServer.id.in_(server_ids))
             )
         }
+        overrides = policy_service.overrides(db, {j.team_id for j in jobs.values()}, servers)
+        flows = policy_service.flow_policies(db, {s.zone_id for s in servers.values()})
         db.commit()
-        return cls(jobs, revisions, servers)
+        return cls(jobs, revisions, servers, overrides, flows)
+
+    def violations(
+        self, job: _JobRow, revision: _RevisionRow, servers: dict[str, _ServerRow]
+    ) -> list[Violation]:
+        """Access and flow re-evaluated for the revision about to run (design §5.3)."""
+        live = {i: s for i, s in servers.items() if not s.deleted}
+        access = {
+            i: effective_access(s.default_access, self.overrides.get((job.team_id, i)))
+            for i, s in live.items()
+        }
+        remotes = [
+            Remote(str(r["name"]), str(r["role"]), str(r["git_server_id"]))
+            for r in revision.snapshot["remotes"]
+            if r["enabled"]
+        ]
+        return check(remotes, access, {i: s.zone_id for i, s in live.items()}, self.flows)
 
 
 def _server_ids(snapshot: dict[str, Any]) -> set[str]:
@@ -389,14 +422,36 @@ def _claim_one(
     could deadlock with a transaction that takes them in another order.
     """
     resolved = _resolve(context, candidate)
-    if resolved is None or not _covers(worker, resolved[2]):
+    if resolved is None:
+        return None
+    # A run the policy forbids ends whichever worker walks past it: it must not wait
+    # for a worker of its zones, which may never come (design §5.3).
+    denied = context.violations(*resolved)
+    if not denied and not _covers(worker, resolved[2]):
         return None
     # The context was read a moment ago; a job saved since must run its new revision
-    # (REQ-EXE-01). One query per run about to be claimed, none for the others.
+    # (REQ-EXE-01). One query per run about to be claimed or denied, none for the others.
     current = db.scalar(select(SyncJob.current_revision_id).where(SyncJob.id == candidate.job_id))
     if current != resolved[0].current_revision_id:
-        resolved = _resolve(_ClaimContext.load(db, [candidate]), candidate)
-        if resolved is None or not _covers(worker, resolved[2]):
+        fresh = _ClaimContext.load(db, [candidate])
+        resolved = _resolve(fresh, candidate)
+        if resolved is None:
+            return None
+        denied = fresh.violations(*resolved)
+        if not denied and not _covers(worker, resolved[2]):
+            return None
+    if denied:
+        # The policy facts are as old as the chunk; denial is final, so confirm it on
+        # fresh ones (a cost only on this path).
+        fresh = _ClaimContext.load(db, [candidate])
+        resolved = _resolve(fresh, candidate)
+        if resolved is None:
+            return None
+        denied = fresh.violations(*resolved)
+        if denied:
+            _deny(db, candidate.run_id, denied, settings)
+            return None
+        if not _covers(worker, resolved[2]):
             return None
     job, revision, servers = resolved
     token = generate_token()
@@ -450,6 +505,20 @@ def _resolve(
 def _covers(worker: Worker, servers: dict[str, _ServerRow]) -> bool:
     """REQ-EXE-04: only workers covering every remote zone."""
     return worker.all_zones or {s.zone_id for s in servers.values()} <= set(worker.zones)
+
+
+def _deny(db: Session, run_id: str, denied: list[Violation], settings: Settings) -> None:
+    """End a queued run whose revision the access or flow policy forbids (ADR-0010)."""
+    if not _lock_run(db, run_id, Run.status == RunStatus.QUEUED):
+        db.rollback()  # claimed, canceled or finished meanwhile: not ours to end
+        return
+    run = db.get(Run, run_id, populate_existing=True)
+    if run is None:
+        db.rollback()
+        return
+    message = "; ".join(v.message for v in denied)
+    complete(db, run, [], ErrorCode.POLICY_DENIED, message, settings)
+    db.commit()
 
 
 def _fail_unclaimable(db: Session, run_id: str, exc: Exception, settings: Settings) -> None:

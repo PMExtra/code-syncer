@@ -26,6 +26,7 @@
 | [ADR-0016](./0016-unified-deployment-config.md) | 统一的部署配置：YAML 文件与环境变量映射 | 已接受 |
 | [ADR-0017](./0017-ref-state-and-history.md) | Ref 当前状态与逐条历史记录 | 已接受 |
 | [ADR-0018](./0018-git-error-classification.md) | Git 错误归类：只识别确定的报错，其余记为未知 | 已接受 |
+| [ADR-0019](./0019-source-side-access.md) | 源端同样受访问级别约束 | 已接受 |
 
 ## 模板
 
