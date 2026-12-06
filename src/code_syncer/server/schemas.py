@@ -385,6 +385,25 @@ class JobOut(BaseModel):
     updated_at: datetime
 
 
+class WebhookIn(BaseModel):
+    enabled: bool = True
+
+
+class WebhookOut(BaseModel):
+    """A job's webhook (design §9.6). The secret is only ever in WebhookSecretOut."""
+
+    provider: str
+    url: str
+    enabled: bool
+    created_at: datetime
+    last_delivery_at: datetime | None
+    last_delivery_result: str | None
+
+
+class WebhookSecretOut(WebhookOut):
+    secret: str  # shown once: only its digest is kept
+
+
 class JobSaveOut(BaseModel):
     job: JobOut
     revision_created: bool

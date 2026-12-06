@@ -317,6 +317,27 @@ _QUEUED = text("status = 'queued' AND dry_run = false")
 _RUNNING = text("status = 'running'")
 
 
+class Webhook(Base):
+    """A job's webhook endpoint (design §9.6)."""
+
+    __tablename__ = "webhooks"
+    __table_args__ = (
+        live_unique("uq_webhooks_job", "job_id"),
+        UniqueConstraint("public_id", name="uq_webhooks_public_id"),
+    )
+
+    id: Mapped[str] = _id()
+    job_id: Mapped[str] = mapped_column(ForeignKey("sync_jobs.id"))
+    provider: Mapped[str] = mapped_column(String(20))
+    public_id: Mapped[str] = mapped_column(String(64))
+    secret_hash: Mapped[str] = mapped_column(String(64))
+    enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    last_delivery_at: Mapped[datetime | None]
+    last_delivery_result: Mapped[str | None] = mapped_column(String(20))
+    created_at: Mapped[datetime] = _created()
+    deleted_at: Mapped[datetime | None]
+
+
 class Run(Base):
     __tablename__ = "runs"
     __table_args__ = (

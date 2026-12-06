@@ -96,6 +96,11 @@ class World:
         )
         return str(out["job"]["id"])
 
+    def new_webhook_job(self) -> str:
+        job = self.new_job()
+        self.owner.put(f"/api/v1/teams/{TEAM}/jobs/{job}/webhook", {}, expect=201)
+        return job
+
     def new_member(self) -> str:
         name = f"extra{next(self.counter)}"
         created = self.p.api.post("/api/v1/admin/users", {"username": name}, expect=201)
@@ -117,7 +122,7 @@ def world(platform: Platform, master_key_env: str) -> World:
         "/api/v1/admin/git-servers",
         {
             "name": "git",
-            "provider": "generic",
+            "provider": "gitlab",  # so that jobs can have webhooks
             "http_url": "http://git.invalid",
             "zone_id": zone["id"],
             "default_access": "write",
@@ -234,6 +239,24 @@ MATRIX: dict[tuple[str, str], tuple[Role, Build]] = {
     ("GET", "/jobs/{job_id}/revisions/{number}"): (
         Role.VIEWER,
         lambda w, t: Call("GET", w.path(PREFIX + "/jobs/{j}/revisions/1", t, j=w.job_id)),
+    ),
+    ("GET", "/jobs/{job_id}/webhook"): (
+        Role.VIEWER,
+        lambda w, t: Call("GET", w.path(PREFIX + "/jobs/{j}/webhook", t, j=w.new_webhook_job())),
+    ),
+    ("PUT", "/jobs/{job_id}/webhook"): (
+        Role.MAINTAINER,
+        lambda w, t: Call("PUT", w.path(PREFIX + "/jobs/{j}/webhook", t, j=w.new_job()), {}),
+    ),
+    ("POST", "/jobs/{job_id}/webhook/secret"): (
+        Role.MAINTAINER,
+        lambda w, t: Call(
+            "POST", w.path(PREFIX + "/jobs/{j}/webhook/secret", t, j=w.new_webhook_job()), {}
+        ),
+    ),
+    ("DELETE", "/jobs/{job_id}/webhook"): (
+        Role.MAINTAINER,
+        lambda w, t: Call("DELETE", w.path(PREFIX + "/jobs/{j}/webhook", t, j=w.new_webhook_job())),
     ),
     ("POST", "/jobs/{job_id}/sync"): (
         Role.OPERATOR,

@@ -16,7 +16,8 @@ from code_syncer.core.plan import CHANGE_ACTIONS, ItemStatus
 from code_syncer.core.policy import Access
 from code_syncer.core.refs import is_valid_ref_name
 from code_syncer.server import audit
-from code_syncer.server.deps import Ctx, LogsDep, VaultDep
+from code_syncer.server.config import Settings
+from code_syncer.server.deps import Ctx, LogsDep, SettingsDep, VaultDep
 from code_syncer.server.errors import ApiError, conflict, not_found, unprocessable
 from code_syncer.server.models import (
     AuditLog,
@@ -29,6 +30,7 @@ from code_syncer.server.models import (
     Run,
     RunTrigger,
     SyncJob,
+    Webhook,
     new_id,
     utcnow,
 )
@@ -57,11 +59,15 @@ from code_syncer.server.schemas import (
     SyncOut,
     TeamGitServerOut,
     TriggerOut,
+    WebhookIn,
+    WebhookOut,
+    WebhookSecretOut,
 )
 from code_syncer.server.services import audit_query, platform, policy
 from code_syncer.server.services import jobs as job_service
 from code_syncer.server.services import members as member_service
 from code_syncer.server.services import runs as run_service
+from code_syncer.server.services import webhooks as webhook_service
 from code_syncer.server.services.audit_query import AuditFilter
 from code_syncer.server.team_scope import Role, TeamContext
 
@@ -362,6 +368,62 @@ def delete_job(job_id: str, ctx: Ctx, request: Request) -> None:
     ctx.require(Role.MAINTAINER)
     job = ctx.get(SyncJob, job_id, "job")
     job_service.delete_job(ctx, job, _expected_version(request, required=False))
+    ctx.db.commit()
+
+
+def _webhook_out(settings: Settings, webhook: Webhook) -> WebhookOut:
+    return WebhookOut(
+        provider=webhook.provider,
+        url=webhook_service.url(settings, webhook),
+        enabled=webhook.enabled,
+        created_at=webhook.created_at,
+        last_delivery_at=webhook.last_delivery_at,
+        last_delivery_result=webhook.last_delivery_result,
+    )
+
+
+def _with_secret(settings: Settings, webhook: Webhook, secret: str) -> WebhookSecretOut:
+    return WebhookSecretOut(**_webhook_out(settings, webhook).model_dump(), secret=secret)
+
+
+@router.get("/jobs/{job_id}/webhook")
+def get_webhook(job_id: str, ctx: Ctx, settings: SettingsDep) -> WebhookOut:
+    job = ctx.get(SyncJob, job_id, "job")
+    webhook = webhook_service.live_webhook(ctx.db, job.id)
+    if webhook is None:
+        raise not_found("webhook")
+    return _webhook_out(settings, webhook)
+
+
+@router.put("/jobs/{job_id}/webhook")
+def save_webhook(
+    job_id: str, body: WebhookIn, ctx: Ctx, settings: SettingsDep, response: Response
+) -> WebhookOut | WebhookSecretOut:
+    """Create the webhook (201, with its secret shown once) or switch it on or off."""
+    ctx.require(Role.MAINTAINER)
+    job = ctx.get(SyncJob, job_id, "job")
+    webhook, secret = webhook_service.save(ctx, job, body.enabled)
+    ctx.db.commit()
+    if secret is None:
+        return _webhook_out(settings, webhook)
+    response.status_code = 201
+    return _with_secret(settings, webhook, secret)
+
+
+@router.post("/jobs/{job_id}/webhook/secret")
+def rotate_webhook_secret(job_id: str, ctx: Ctx, settings: SettingsDep) -> WebhookSecretOut:
+    ctx.require(Role.MAINTAINER)
+    job = ctx.get(SyncJob, job_id, "job")
+    webhook, secret = webhook_service.rotate_secret(ctx, job)
+    ctx.db.commit()
+    return _with_secret(settings, webhook, secret)
+
+
+@router.delete("/jobs/{job_id}/webhook", status_code=204)
+def delete_webhook(job_id: str, ctx: Ctx) -> None:
+    ctx.require(Role.MAINTAINER)
+    job = ctx.get(SyncJob, job_id, "job")
+    webhook_service.delete(ctx, job)
     ctx.db.commit()
 
 

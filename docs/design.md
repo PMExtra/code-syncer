@@ -233,7 +233,7 @@ erDiagram
 | `JobRemote` | `job_id`, `role`, `name`, `git_server_id`, `repo_path`, `credential_id`, `enabled` | `role ∈ source / target` |
 | `SyncRule` | `job_id`, `position`, `source_pattern`, `target_pattern`, `excludes[]`, `non_ff`, `prune`, `target_remote_ids[]` | 仅映射模式使用；`id` 在编辑中保持不变 |
 | `JobConfigRevision` | `job_id`, `number`, `content_hash`, `snapshot`, `created_by`, `created_at` | 不可变；见第 14.1 节 |
-| `Webhook` | `job_id`, `public_id`, `secret_hash`, `enabled` | `public_id` 为随机不可猜测值 |
+| `Webhook` | `job_id`, `provider`, `public_id`, `secret_hash`, `enabled`, `last_delivery_at`, `last_delivery_result` | `public_id` 为随机不可猜测值；见第 9.6 节 |
 | `Run` | `job_id`, `team_id`, `config_revision_id`, `dry_run`, `status`, `scope`, `worker_id`, `lease_token`, `lease_expires_at`, `not_before`, `preferred_worker_id`, `credential_versions`, `started_at`, `finished_at`, `error_code`, `error_message`, `has_changes`, `log_path`, `log_size`, `log_truncated` | 见第 9 节 |
 | `RunTrigger` | `run_id`, `type`, `actor_user_id`, `refs[]`, `detail`, `created_at` | `type ∈ manual / poll / webhook / reconcile / retry / config` |
 | `RefResult` | `run_id`, `target_remote_id`, `rule_key`, `source_ref`, `source_sha`, `target_ref`, `old_sha`, `new_sha`, `action`, `status`, `reason_code`, `message`, `scanned_at` | 历史记录，每次运行每个 ref 一行，含 `noop`；见第 8.4、14.3 节 |
@@ -783,6 +783,44 @@ stateDiagram-v2
   推后一个间隔后触发。保存作业时，校准从关闭变为开启或间隔改变，
   `next_reconcile_at` 设为当前时间加一个间隔；关闭时清空。
 
+### 9.6 Webhook
+
+（`REQ-TRG-03`、`ADR-0004`）
+
+- 维护者可以为作业启用 Webhook，前提是源端服务器的 Provider 具备 `WEBHOOK`
+  能力（P0 只有 `gitlab`）。启用时生成不可猜测的 `public_id` 与密钥；密钥只在
+  生成时返回一次，Server 只保存摘要。之后可以重新生成密钥（旧密钥立即失效）、
+  停用或删除。删除作业时一并删除它的 Webhook。
+- 地址为 `/hooks/{provider}/{public_id}`，`provider` 取启用时源端的 Provider
+  （作业中已启用的源端仓库所在的、未删除的 Git 服务器）。
+  配置了 `SERVER_URL` 时接口返回完整地址，否则只返回路径。
+- 接收的处理顺序：
+  1. 请求体超过 1 MiB：返回 `413`。
+  2. 校验失败按 5 分钟内 30 次限流，超过后返回 `429`，不再校验。地址未对应
+     任何 Webhook 的失败计入来源地址（经受信任代理还原，第 12.1 节）；
+     对应某个 Webhook 的失败计入“来源地址 + 该 Webhook”。同一 GitLab
+     的所有 Webhook 来自同一地址，一个密钥过期的 Webhook 不应阻断其他
+     Webhook。来源地址被限流时，它的所有请求都返回 `429`。失败记录的数量有
+     上限，记满时无法记录的来源同样返回 `429`，取舍与登录限流相同（第 12 节）。
+  3. `public_id` 不存在或已删除、`provider` 不一致、所属作业或团队已删除，
+     以及密钥错误：一律返回 `401`，响应不区分这些情况，并按上一步计入失败次数。
+  4. 由 Provider 校验密钥：GitLab 为 `X-Gitlab-Token` 请求头，比较其摘要，
+     使用常量时间比较。
+  5. 请求体不是该 Provider 的事件格式，或其中的 ref 不是合法的完整 ref 名：
+     返回 `400`。
+  6. Webhook 已停用、作业已停用、源端已不是该 Provider、事件类型不支持、
+     ref 未命中规则：返回 `200`，不产生运行。响应体与产生运行时相同，
+     不说明原因，不暴露作业或规则细节。
+  7. 否则以 `webhook` 触发，范围为事件中的 ref，合并规则同第 9.2 节。
+     不使用事件中的 sha，同步以拉取到的状态为准。
+- GitLab 支持 `Push Hook` 与 `Tag Push Hook`（`X-Gitlab-Event` 请求头），
+  取请求体中的 `ref`。删除分支或 tag 的推送同样触发该 ref 的同步，
+  是否删除目标 ref 由规则的 `prune` 决定。
+- Webhook 记录最近一次被接受的时间与结果（已触发或已忽略），不写操作审计；
+  启用、停用、重新生成密钥与删除写操作审计。
+- 尚未在真实 GitLab 上验证：请求格式依据 GitLab 文档，测试使用按文档整理的
+  示例载荷（`tests/fixtures/gitlab/`）。
+
 ## 10. Worker 协议
 
 （`ADR-0007`）
@@ -1163,7 +1201,7 @@ Server 的网络相关配置（配置方式见第 17 节）：
 | 认证 | `/auth/login`、`/auth/logout`、`/auth/password`、`/me` |
 | 平台管理 | `/admin/teams`（含配额）、`/admin/teams/{team}/members`、`/admin/runs`、`/admin/users`（含 `POST /admin/users/{id}/password` 重置密码）、`/admin/zones`、`/admin/zone-flow-policies`、`/admin/git-servers`、`/admin/git-servers/{id}/team-access`、`/admin/workers`（含 `POST /admin/workers/{id}/token` 轮换 Token）、`/admin/audit-logs` |
 | 团队 | `/teams/{team}/members`、`/credentials`、`/credential-inspections`、`/git-servers`（含本团队访问级别） |
-| 作业 | `/teams/{team}/jobs`、`/jobs/{id}/webhook`、`/jobs/{id}/revisions` |
+| 作业 | `/teams/{team}/jobs`、`/jobs/{id}/webhook`（`GET` / `PUT` / `DELETE`，`POST /jobs/{id}/webhook/secret` 重新生成密钥）、`/jobs/{id}/revisions` |
 | 触发 | `POST /teams/{team}/jobs/{id}/sync`（可选 `refs`）、`POST /teams/{team}/sync`（批量）、`POST /jobs/{id}/preview` 与 `POST /jobs/{id}/dry-run`（P1） |
 | 运行 | `/teams/{team}/runs`、`/runs/{id}`、`/runs/{id}/results`（游标分页）、`/runs/{id}/log`、`POST /runs/{id}/cancel` |
 | Ref 状态 | `/teams/{team}/jobs/{id}/refs`（游标分页，可按目标仓库与结论筛选） |

@@ -469,6 +469,9 @@ def delete_job(ctx: TeamContext, job: SyncJob, expected_version: int | None = No
     check_version(job, expected_version)
     job.deleted_at = utcnow()
     run_service.cancel_queued_runs(ctx.db, job, "job deleted")
+    from code_syncer.server.services import webhooks
+
+    webhooks.delete_for_job(ctx.db, job.id)
     audit.record(
         ctx.db,
         "job.delete",

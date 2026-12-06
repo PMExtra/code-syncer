@@ -15,6 +15,7 @@ from code_syncer.server.api import auth as auth_api
 from code_syncer.server.app import create_app
 from code_syncer.server.bootstrap import ensure_builtin_worker, ensure_initial_admin
 from code_syncer.server.config import Settings
+from code_syncer.server.services import webhooks as webhook_service
 from code_syncer.worker.agent import WorkerAgent
 from code_syncer.worker.client import WorkerClient
 from tests.integration.git_server import GitHttpServer, running_server
@@ -107,6 +108,7 @@ class Platform:
 @pytest.fixture
 def platform(settings: Settings, tmp_path: Path) -> Iterator[Platform]:
     auth_api._failures.clear()  # login throttle is process-wide
+    webhook_service.throttle.entries.clear()  # so is the webhook one
     app = create_app(settings)
     with TestClient(app) as client:
         with app.state.sessionmaker() as db:

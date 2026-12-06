@@ -10,7 +10,7 @@ from fastapi import FastAPI, Request, Response
 
 from code_syncer import __version__
 from code_syncer.server import migrate
-from code_syncer.server.api import admin, auth, team, worker
+from code_syncer.server.api import admin, auth, hooks, team, worker
 from code_syncer.server.background import BackgroundLoop
 from code_syncer.server.config import Settings
 from code_syncer.server.db import make_engine, make_sessionmaker
@@ -69,6 +69,6 @@ def create_app(settings: Settings, *, run_migrations: bool = True) -> FastAPI:
     app.add_middleware(ProxyHeadersMiddleware, trusted=settings.trusted_proxies)
 
     install_error_handlers(app)
-    for router in (auth.router, admin.router, team.router, worker.router):
+    for router in (auth.router, admin.router, team.router, worker.router, hooks.router):
         app.include_router(router)
     return app
