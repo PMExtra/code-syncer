@@ -1,10 +1,12 @@
 import { createRouter, createWebHistory, type RouteRecordRaw } from "vue-router";
 
+import type { Role } from "@/api/types";
 import { useSession } from "@/stores/session";
 
 declare module "vue-router" {
   interface RouteMeta {
     public?: boolean;
+    role?: Role; // the least role in the team that the page is for
   }
 }
 
@@ -17,9 +19,30 @@ const routes: RouteRecordRaw[] = [
     component: () => import("@/components/AppLayout.vue"),
     children: [
       { path: "", name: "overview", component: () => import("@/views/OverviewView.vue") },
+      {
+        path: "jobs/new",
+        name: "job-new",
+        component: () => import("@/views/JobEditView.vue"),
+        meta: { role: "maintainer" },
+      },
       { path: "jobs/:jobId", name: "job", component: () => import("@/views/JobView.vue") },
+      {
+        path: "jobs/:jobId/edit",
+        name: "job-edit",
+        component: () => import("@/views/JobEditView.vue"),
+        meta: { role: "maintainer" },
+      },
       { path: "runs", name: "runs", component: () => import("@/views/RunsView.vue") },
       { path: "runs/:runId", name: "run", component: () => import("@/views/RunView.vue") },
+      { path: "credentials", name: "credentials", component: () => import("@/views/CredentialsView.vue") },
+      { path: "members", name: "members", component: () => import("@/views/MembersView.vue") },
+      {
+        path: "audit",
+        name: "audit",
+        component: () => import("@/views/AuditView.vue"),
+        meta: { role: "operator" },
+      },
+      { path: "forbidden", name: "forbidden", component: () => import("@/views/ForbiddenView.vue") },
     ],
   },
   {
@@ -65,6 +88,7 @@ router.beforeEach(async (to) => {
       return { name: "not-found", params: { pathMatch: to.path.slice(1).split("/") } };
     }
     session.selectTeam(slug);
+    if (to.meta.role && !session.can(to.meta.role)) return { name: "forbidden", params: { team: slug } };
   }
   return true;
 });

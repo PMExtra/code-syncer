@@ -1,21 +1,43 @@
 <script setup lang="ts">
+import { ElMessage, ElMessageBox } from "element-plus";
 import { computed, onMounted, ref, watch } from "vue";
 import { useI18n } from "vue-i18n";
-import { RouterLink, useRoute } from "vue-router";
+import { RouterLink, useRoute, useRouter } from "vue-router";
 
 import { ApiError } from "@/api/client";
 import { api } from "@/api/endpoints";
 import type { Job } from "@/api/types";
+import RevisionHistory from "@/components/RevisionHistory.vue";
 import RunTable from "@/components/RunTable.vue";
 import StatusTag from "@/components/StatusTag.vue";
+import WebhookPanel from "@/components/WebhookPanel.vue";
 import { usePaged } from "@/composables/paged";
+import type { NameLookup } from "@/diff";
 import { dateTime, duration, shortSha } from "@/format";
 import { codeText, errorText } from "@/i18n";
+import { useSession } from "@/stores/session";
 
 const { t } = useI18n();
 const route = useRoute();
+const router = useRouter();
+const session = useSession();
 const team = String(route.params.team);
 const jobId = String(route.params.jobId);
+
+// Names for ids in the configuration; a lookup that fails only leaves ids showing.
+const names = ref<NameLookup>({ servers: {}, credentials: {} });
+const users = ref<Record<string, string>>({});
+const providers = ref<Record<string, string>>({});
+// Webhooks come from the enabled source's server, as the Server decides it (REQ-TRG-03);
+// unknown servers are given the benefit of the doubt.
+const webhookSupported = computed(() => {
+  const source = job.value?.remotes.find((r) => r.role === "source" && r.enabled);
+  const provider = source ? providers.value[source.git_server_id] : undefined;
+  return provider === undefined || provider === "gitlab";
+});
+const syncOpen = ref(false);
+const syncRefs = ref<string[]>([]);
+const busy = ref(false);
 
 const job = ref<Job | null>(null);
 const missing = ref(false);
@@ -44,7 +66,62 @@ watch(tab, (value) => {
   if (value === "runs" && runs.items.value.length === 0) void runs.reload();
 });
 
+async function loadNames(): Promise<void> {
+  const [servers, credentials, members] = await Promise.allSettled([
+    api.gitServers(team),
+    api.credentials(team),
+    api.members(team),
+  ]);
+  if (servers.status === "fulfilled") {
+    providers.value = Object.fromEntries(servers.value.items.map((s) => [s.id, s.provider]));
+  }
+  names.value = {
+    servers: servers.status === "fulfilled" ? Object.fromEntries(servers.value.items.map((s) => [s.id, s.name])) : {},
+    credentials:
+      credentials.status === "fulfilled" ? Object.fromEntries(credentials.value.items.map((c) => [c.id, c.name])) : {},
+  };
+  users.value = members.status === "fulfilled" ? Object.fromEntries(members.value.items.map((m) => [m.user_id, m.username])) : {};
+}
+
+async function sync(): Promise<void> {
+  busy.value = true;
+  try {
+    const out = await api.syncJob(team, jobId, syncRefs.value.length ? syncRefs.value : null);
+    syncOpen.value = false;
+    syncRefs.value = [];
+    ElMessage.success(out.merged ? t("job.syncMerged") : t("job.syncQueued"));
+    await router.push({ name: "run", params: { team, runId: out.run_id } });
+  } catch (exc) {
+    ElMessage.error(errorText(exc));
+  } finally {
+    busy.value = false;
+  }
+}
+
+async function remove(): Promise<void> {
+  if (!job.value) return;
+  try {
+    await ElMessageBox.confirm(t("job.deleteConfirm", { name: job.value.name }), t("app.confirm"), {
+      type: "warning",
+      confirmButtonText: t("app.delete"),
+    });
+  } catch {
+    return;
+  }
+  busy.value = true;
+  try {
+    await api.deleteJob(team, jobId, job.value.version);
+    ElMessage.success(t("job.deleted"));
+    await router.push({ name: "overview", params: { team } });
+  } catch (exc) {
+    ElMessage.error(errorText(exc));
+  } finally {
+    busy.value = false;
+  }
+}
+
 onMounted(async () => {
+  void loadNames();
   try {
     job.value = await api.job(team, jobId);
     void refs.reload();
@@ -64,7 +141,28 @@ onMounted(async () => {
         <h1>{{ job.name }}</h1>
         <StatusTag kind="health" :value="job.health" />
         <el-tag v-if="!job.enabled" type="info" size="small">{{ t("job.disabled") }}</el-tag>
+        <div class="spacer" />
+        <el-button v-if="session.can('operator')" type="primary" :disabled="!job.enabled" @click="syncOpen = true">
+          {{ t("job.sync") }}
+        </el-button>
+        <el-button v-if="session.can('maintainer')" @click="router.push({ name: 'job-edit', params: { team, jobId } })">
+          {{ t("app.edit") }}
+        </el-button>
+        <el-button v-if="session.can('maintainer')" type="danger" plain :loading="busy" @click="remove">
+          {{ t("app.delete") }}
+        </el-button>
       </div>
+      <el-dialog v-model="syncOpen" :title="t('job.sync')" width="520px">
+        <el-form label-position="top">
+          <el-form-item :label="t('job.syncRefs')">
+            <el-input-tag v-model="syncRefs" :placeholder="t('job.syncRefsPlaceholder')" />
+          </el-form-item>
+        </el-form>
+        <template #footer>
+          <el-button @click="syncOpen = false">{{ t("app.cancel") }}</el-button>
+          <el-button type="primary" :loading="busy" @click="sync">{{ t("job.syncStart") }}</el-button>
+        </template>
+      </el-dialog>
       <el-descriptions :column="3" border size="small" class="block">
         <el-descriptions-item :label="t('job.mode')">{{ t(`enums.mode.${job.mode}`) }}</el-descriptions-item>
         <el-descriptions-item :label="t('job.revision')">{{ job.current_revision ?? "" }}</el-descriptions-item>
@@ -149,8 +247,14 @@ onMounted(async () => {
             <el-table-column :label="t('job.remote.role')" width="90">
               <template #default="{ row }">{{ t(`enums.role.${row.role}`) }}</template>
             </el-table-column>
+            <el-table-column :label="t('jobEdit.server')" width="160">
+              <template #default="{ row }">{{ names.servers[row.git_server_id] ?? row.git_server_id }}</template>
+            </el-table-column>
             <el-table-column :label="t('job.remote.repo')" min-width="220">
               <template #default="{ row }"><span class="mono">{{ row.repo_path }}</span></template>
+            </el-table-column>
+            <el-table-column :label="t('jobEdit.credential')" width="160">
+              <template #default="{ row }">{{ names.credentials[row.credential_id] ?? row.credential_id }}</template>
             </el-table-column>
             <el-table-column :label="t('job.remote.enabled')" width="80">
               <template #default="{ row }"><el-switch :model-value="row.enabled" disabled size="small" /></template>
@@ -184,6 +288,14 @@ onMounted(async () => {
             </el-table>
           </template>
         </el-tab-pane>
+
+        <el-tab-pane :label="t('job.tabs.revisions')" name="revisions" lazy>
+          <RevisionHistory :team="team" :job-id="jobId" :names="names" :users="users" />
+        </el-tab-pane>
+
+        <el-tab-pane :label="t('job.tabs.webhook')" name="webhook" lazy>
+          <WebhookPanel :team="team" :job-id="jobId" :can-edit="session.can('maintainer')" :supported="webhookSupported" />
+        </el-tab-pane>
       </el-tabs>
     </template>
     <div v-else v-loading="true" class="placeholder" />
@@ -199,6 +311,9 @@ onMounted(async () => {
 }
 .ns {
   margin-right: 8px;
+}
+.spacer {
+  flex: 1;
 }
 .placeholder {
   height: 200px;

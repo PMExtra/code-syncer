@@ -3,7 +3,8 @@ import { computed, ref } from "vue";
 
 import { ApiError, setCsrfToken } from "@/api/client";
 import { api } from "@/api/endpoints";
-import type { Me, Membership } from "@/api/types";
+import type { Me, Membership, Role } from "@/api/types";
+import { atLeast } from "@/roles";
 
 const TEAM_KEY = "code-syncer.team";
 
@@ -17,6 +18,11 @@ export const useSession = defineStore("session", () => {
   const loggedIn = computed(() => me.value !== null || mustChangePassword.value);
   const teams = computed<Membership[]>(() => me.value?.teams ?? []);
   const team = computed(() => teams.value.find((t) => t.slug === teamSlug.value) ?? null);
+
+  /** Whether the user's role in the current team allows an action (the Server decides). */
+  function can(min: Role): boolean {
+    return atLeast(team.value?.role, min);
+  }
 
   function accept(value: Me): void {
     setCsrfToken(value.csrf_token);
@@ -86,5 +92,6 @@ export const useSession = defineStore("session", () => {
     logout,
     clear,
     selectTeam,
+    can,
   };
 });

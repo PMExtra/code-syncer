@@ -45,9 +45,10 @@ export interface Rule {
   source_pattern: string;
   target_pattern: string;
   excludes: string[];
-  non_ff: string;
+  non_ff: "reject" | "force" | "skip";
   prune: boolean;
   targets: string[] | null;
+  target_remote_ids: string[] | null;
 }
 
 export interface Job {
@@ -131,4 +132,157 @@ export interface RefState {
   scanned_at: string;
   last_run_id: string;
   changed_at: string | null;
+}
+
+export type Access = "hidden" | "visible" | "read" | "write";
+
+export interface TeamGitServer {
+  id: string;
+  name: string;
+  provider: "gitlab" | "generic";
+  http_url: string | null;
+  ssh_url: string | null;
+  zone_id: string;
+  access: Access;
+}
+
+export type CredentialKind = "token" | "basic" | "ssh_key";
+
+export interface Credential {
+  id: string;
+  name: string;
+  git_server_id: string;
+  kind: CredentialKind;
+  username: string;
+  status: "unknown" | "valid" | "invalid";
+  last_checked_at: string | null;
+  last_error: string | null;
+  expires_at: string | null;
+  created_at: string;
+  usable: boolean;
+}
+
+export interface CredentialInput {
+  name: string;
+  git_server_id: string;
+  kind: CredentialKind;
+  username: string;
+  secret: string;
+  expires_at: string | null;
+}
+
+export type CredentialUpdate = Partial<Omit<CredentialInput, "git_server_id" | "kind">>;
+
+export interface InspectionInput {
+  credential_id?: string;
+  git_server_id?: string;
+  kind?: CredentialKind;
+  username?: string;
+  secret?: string;
+  repo_path?: string;
+}
+
+export interface TokenInfo {
+  name: string;
+  active: boolean;
+  expires_at: string | null; // a date
+  scopes: string[];
+  can_rotate: boolean;
+}
+
+export interface Inspection {
+  id: string;
+  status: "pending" | "running" | "succeeded" | "failed" | "expired";
+  created_at: string;
+  expires_at: string;
+  token: TokenInfo | null;
+  connected: boolean | null;
+  error_code: string | null;
+  error_message: string;
+  credential_updated: boolean;
+}
+
+export interface RemoteInput {
+  id?: string;
+  name: string;
+  role: "source" | "target";
+  git_server_id: string;
+  repo_path: string;
+  credential_id: string;
+  enabled: boolean;
+}
+
+export interface RuleInput {
+  id?: string;
+  source_pattern: string;
+  target_pattern: string | null;
+  excludes: string[];
+  non_ff: "reject" | "force" | "skip";
+  prune: boolean;
+  targets: string[] | null;
+}
+
+export interface JobInput {
+  name: string;
+  mode: "mapping" | "mirror";
+  mirror_namespaces: string[] | null;
+  enabled: boolean;
+  timeout_seconds: number;
+  poll_interval_seconds: number | null;
+  reconcile_interval_seconds: number | null;
+  remotes: RemoteInput[];
+  rules: RuleInput[];
+}
+
+export interface JobSave {
+  job: Job;
+  revision_created: boolean;
+}
+
+export interface Webhook {
+  provider: string;
+  url: string;
+  enabled: boolean;
+  created_at: string;
+  last_delivery_at: string | null;
+  last_delivery_result: string | null;
+}
+
+export interface WebhookSecret extends Webhook {
+  secret: string;
+}
+
+export interface Revision {
+  number: number;
+  content_hash: string;
+  created_by: string | null;
+  created_at: string;
+}
+
+export interface RevisionDetail extends Revision {
+  snapshot: Record<string, unknown>;
+}
+
+export interface SyncResult {
+  run_id: string;
+  merged: boolean;
+}
+
+export interface Member {
+  user_id: string;
+  username: string;
+  role: Role;
+}
+
+export interface AuditLog {
+  id: string;
+  team_id: string | null;
+  actor_user_id: string | null;
+  actor: string | null;
+  action: string;
+  object_type: string;
+  object_id: string | null;
+  before: Record<string, unknown> | null;
+  after: Record<string, unknown> | null;
+  created_at: string;
 }

@@ -55,9 +55,10 @@ export async function request<T>(
   method: string,
   path: string,
   body?: unknown,
-  options: { text?: boolean; quietUnauthenticated?: boolean } = {},
+  options: { text?: boolean; quietUnauthenticated?: boolean; ifMatch?: number } = {},
 ): Promise<T> {
   const headers: Record<string, string> = { Accept: "application/json" };
+  if (options.ifMatch !== undefined) headers["If-Match"] = `"${options.ifMatch}"`;
   if (body !== undefined) headers["Content-Type"] = "application/json";
   if (method !== "GET" && csrfToken) headers["X-CSRF-Token"] = csrfToken;
   let response: Response;

@@ -8,10 +8,12 @@ import type { Job } from "@/api/types";
 import StatusTag from "@/components/StatusTag.vue";
 import { dateTime, number } from "@/format";
 import { codeText, errorText } from "@/i18n";
+import { useSession } from "@/stores/session";
 
 const { t } = useI18n();
 const route = useRoute();
 const team = String(route.params.team);
+const session = useSession();
 
 const jobs = ref<Job[]>([]);
 const loading = ref(true);
@@ -60,6 +62,9 @@ onMounted(load);
       </div>
       <div class="spacer" />
       <el-switch v-model="onlyFailing" :active-text="t('overview.onlyFailing')" />
+      <RouterLink v-if="session.can('maintainer')" :to="{ name: 'job-new', params: { team } }" class="el-button el-button--primary">
+        {{ t("overview.newJob") }}
+      </RouterLink>
     </div>
     <el-alert v-if="error" :title="error" type="error" :closable="false" show-icon>
       <el-button size="small" @click="load">{{ t("app.retry") }}</el-button>
