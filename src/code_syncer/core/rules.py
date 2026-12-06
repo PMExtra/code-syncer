@@ -75,8 +75,24 @@ def mirror_rules(namespaces: Sequence[str] = DEFAULT_MIRROR_NAMESPACES) -> list[
     """Mirror mode is a preset: one force + prune rule per namespace (design §7.4)."""
     rules = []
     for ns in namespaces:
-        if not ns.endswith("/"):
-            raise PatternError(f"mirror namespace must end with '/': {ns!r}")
+        segments = ns.split("/")[:-1]  # "refs/heads/" -> ["refs", "heads"]
+        if (
+            not ns.endswith("/")
+            or len(segments) < 2
+            or segments[0] != "refs"
+            or "" in segments
+            or "*" in ns
+        ):
+            # Not "refs/" itself: that would take in read-only refs such as GitLab's
+            # refs/merge-requests/*, which mirror mode leaves alone (design §7.4).
+            raise PatternError(
+                f"mirror namespace must look like 'refs/<name>/' without '*': {ns!r}"
+            )
+    for i, a in enumerate(namespaces):
+        for b in namespaces[i + 1 :]:
+            if a.startswith(b) or b.startswith(a):
+                raise PatternError(f"mirror namespaces overlap: {a!r} and {b!r}")
+    for ns in namespaces:
         rules.append(
             make_rule(f"mirror:{ns}", f"{ns}*", f"{ns}*", non_ff=NonFastForward.FORCE, prune=True)
         )

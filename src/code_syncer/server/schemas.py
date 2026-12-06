@@ -350,6 +350,9 @@ class JobIn(BaseModel):
     mirror_namespaces: list[str] | None = None
     enabled: bool = True
     timeout_seconds: int = Field(default=1800, ge=30, le=86400)
+    # Trigger settings (design §9.5); null turns the trigger off.
+    poll_interval_seconds: int | None = Field(default=300, ge=60, le=7 * 86400)
+    reconcile_interval_seconds: int | None = Field(default=86400, ge=3600, le=90 * 86400)
     remotes: list[RemoteIn]
     rules: list[RuleIn] = []
 
@@ -362,6 +365,8 @@ class JobOut(BaseModel):
     mirror_namespaces: list[str]
     enabled: bool
     timeout_seconds: int
+    poll_interval_seconds: int | None
+    reconcile_interval_seconds: int | None
     health: str
     current_revision: int | None
     remotes: list[RemoteOut]

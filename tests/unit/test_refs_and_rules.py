@@ -65,3 +65,24 @@ def test_req_rule_01_mirror_preset() -> None:
     rules = mirror_rules()
     assert [r.key for r in rules] == ["mirror:refs/heads/", "mirror:refs/tags/"]
     assert all(r.prune and r.non_ff == "force" for r in rules)
+
+
+def test_mirror_namespaces_are_validated() -> None:
+    """Design §7.4: refs/ prefix, trailing slash, no '*', no overlap."""
+    assert [r.key for r in mirror_rules(["refs/heads/", "refs/notes/"])] == [
+        "mirror:refs/heads/",
+        "mirror:refs/notes/",
+    ]
+    for bad in (
+        ["heads/"],
+        ["refs/"],
+        ["refs//"],
+        ["refs/heads//"],
+        ["refs/heads"],
+        ["refs/heads/*/"],
+        ["refs/heads/", "refs/heads/"],
+        ["refs/heads/", "refs/heads/release/"],
+        ["refs/heads/release/", "refs/heads/"],
+    ):
+        with pytest.raises(PatternError):
+            mirror_rules(bad)

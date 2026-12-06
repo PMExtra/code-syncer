@@ -329,6 +329,8 @@ def save_job(
     )
     job.enabled = data.enabled
     job.timeout = data.timeout_seconds
+    job.poll_interval = data.poll_interval_seconds
+    job.reconcile_interval = data.reconcile_interval_seconds
     ctx.db.flush()
     _sync_children(ctx, job, data, paths)
 
@@ -447,6 +449,8 @@ def _job_out(
         mirror_namespaces=list(job.mirror_namespaces),
         enabled=job.enabled,
         timeout_seconds=job.timeout,
+        poll_interval_seconds=job.poll_interval,
+        reconcile_interval_seconds=job.reconcile_interval,
         health=job.health,
         current_revision=revision,
         remotes=[RemoteOut.model_validate(e) for e in remotes],

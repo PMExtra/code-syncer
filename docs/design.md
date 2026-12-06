@@ -454,7 +454,10 @@ class PlatformApi(Protocol):
 source_pattern = N*   target_pattern = N*   non_ff = force   prune = true
 ```
 
-默认 `mirror_namespaces = [refs/heads/, refs/tags/]`。
+默认 `mirror_namespaces = [refs/heads/, refs/tags/]`。每个命名空间 MUST 形如
+`refs/<名称>/`（可以有多级，不含空段与 `*`；不能是 `refs/` 本身，否则会包含
+下文所说的内部 ref）；命名空间不能重复，也不能互相包含
+（例如同时配置 `refs/heads/` 与 `refs/heads/release/`），否则保存时返回 `422`。
 镜像模式**不使用** `git push --mirror`。这样不会推送 GitLab 的
 `refs/merge-requests/*`、`refs/keep-around/*` 等只读或内部 ref，并保留逐 ref 审计。
 
@@ -717,6 +720,10 @@ stateDiagram-v2
 ### 9.5 轮询探测
 
 轮询不产生 `Run` 记录，以免历史被大量无变化记录淹没。
+
+- 触发设置属于作业配置，进入配置快照：`poll_interval` 默认 300 秒，取值 60 秒到
+  7 天；`reconcile_interval` 默认 86400 秒，取值 1 小时到 90 天。两者设为空表示
+  关闭。
 
 - 后台循环为 `next_probe_at` 到期的启用作业标记"待探测"。
 - 领取接口在返回运行之外，还返回一批探测项（同样按区域匹配并带短租约；
