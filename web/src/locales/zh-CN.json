@@ -1,0 +1,241 @@
+{
+  "app": {
+    "name": "Code Syncer",
+    "loadMore": "加载更多",
+    "retry": "重试",
+    "empty": "暂无数据",
+    "none": "无",
+    "never": "从未"
+  },
+  "nav": {
+    "overview": "总览",
+    "runs": "运行历史",
+    "team": "团队",
+    "changePassword": "修改密码",
+    "logout": "退出登录"
+  },
+  "login": {
+    "username": "用户名",
+    "password": "密码",
+    "submit": "登录",
+    "required": "请输入用户名和密码"
+  },
+  "password": {
+    "title": "修改密码",
+    "forced": "首次登录或密码被重置后，需要先设置新密码。",
+    "old": "当前密码",
+    "new": "新密码",
+    "confirm": "确认新密码",
+    "submit": "保存",
+    "tooShort": "新密码至少 {min} 个字符",
+    "mismatch": "两次输入的新密码不一致",
+    "sameAsOld": "新密码不能与当前密码相同",
+    "done": "密码已修改",
+    "cancel": "返回"
+  },
+  "home": {
+    "noTeam": "你还没有加入任何团队，请联系团队所有者或平台管理员。"
+  },
+  "overview": {
+    "title": "作业总览",
+    "total": "作业",
+    "failing": "失败",
+    "disabled": "已停用",
+    "onlyFailing": "只看失败",
+    "name": "名称",
+    "mode": "模式",
+    "health": "状态",
+    "revision": "配置版本",
+    "lastProbe": "最近探测",
+    "triggers": "自动触发"
+  },
+  "job": {
+    "notFound": "作业不存在或已删除",
+    "disabled": "已停用",
+    "mode": "模式",
+    "revision": "配置版本",
+    "poll": "轮询间隔",
+    "reconcile": "校准间隔",
+    "off": "关闭",
+    "nextProbe": "下次探测",
+    "lastProbe": "最近探测",
+    "probeError": "探测错误",
+    "nextReconcile": "下次校准",
+    "timeout": "超时",
+    "tabs": {
+      "refs": "Ref 状态",
+      "runs": "运行历史",
+      "config": "配置"
+    },
+    "remotes": "远程仓库",
+    "remote": {
+      "name": "名称",
+      "role": "角色",
+      "repo": "仓库路径",
+      "enabled": "启用"
+    },
+    "rules": "规则",
+    "mirrorNamespaces": "镜像命名空间",
+    "rule": {
+      "source": "源端模式",
+      "target": "目标模式",
+      "excludes": "排除",
+      "nonFf": "非快进",
+      "prune": "删除传播",
+      "targets": "目标仓库",
+      "allTargets": "全部"
+    },
+    "refs": {
+      "statusFilter": "结论",
+      "all": "全部",
+      "target": "目标仓库",
+      "targetRef": "目标 Ref",
+      "sourceRef": "源 Ref",
+      "sourceSha": "源 sha",
+      "targetSha": "目标 sha",
+      "status": "结论",
+      "reason": "原因",
+      "scannedAt": "扫描时间",
+      "changedAt": "最近变更",
+      "lastRun": "最近运行"
+    }
+  },
+  "run": {
+    "title": "运行详情",
+    "notFound": "运行不存在",
+    "job": "作业",
+    "status": "状态",
+    "trigger": "触发",
+    "createdAt": "创建时间",
+    "startedAt": "开始时间",
+    "finishedAt": "结束时间",
+    "duration": "耗时",
+    "revision": "配置版本",
+    "scope": "范围",
+    "allRefs": "全部 ref",
+    "dryRun": "试运行",
+    "changes": "有变更",
+    "error": "错误",
+    "cancelRequested": "已请求取消",
+    "worker": "Worker",
+    "triggers": "触发记录",
+    "triggerDetail": "说明",
+    "triggerRefs": "Ref",
+    "tabs": {
+      "results": "Ref 结果",
+      "log": "执行日志"
+    },
+    "result": {
+      "target": "目标仓库",
+      "rule": "规则",
+      "sourceRef": "源 Ref",
+      "targetRef": "目标 Ref",
+      "change": "变化",
+      "action": "动作",
+      "status": "结论",
+      "reason": "原因"
+    },
+    "emptyLog": "没有日志",
+    "deletedJob": "已删除的作业"
+  },
+  "runs": {
+    "title": "运行历史"
+  },
+  "notFound": {
+    "title": "页面不存在",
+    "back": "返回首页"
+  },
+  "enums": {
+    "runStatus": {
+      "queued": "排队中",
+      "running": "运行中",
+      "succeeded": "成功",
+      "partial": "部分成功",
+      "failed": "失败",
+      "canceled": "已取消"
+    },
+    "itemStatus": {
+      "pending": "待执行",
+      "success": "成功",
+      "failed": "失败",
+      "skipped": "已跳过",
+      "planned": "计划中",
+      "invalid": "已失效"
+    },
+    "action": {
+      "create": "新建",
+      "update": "更新",
+      "force_update": "强制更新",
+      "delete": "删除",
+      "noop": "无需同步",
+      "skip": "跳过"
+    },
+    "health": {
+      "healthy": "正常",
+      "failing": "失败",
+      "unknown": "未知"
+    },
+    "mode": {
+      "mapping": "映射",
+      "mirror": "镜像"
+    },
+    "role": {
+      "source": "源端",
+      "target": "目标端",
+      "owner": "所有者",
+      "maintainer": "维护者",
+      "operator": "操作员",
+      "viewer": "观察者"
+    },
+    "trigger": {
+      "manual": "手动",
+      "poll": "轮询",
+      "webhook": "Webhook",
+      "reconcile": "校准",
+      "retry": "重试",
+      "config": "配置变更"
+    },
+    "nonFf": {
+      "reject": "拒绝",
+      "force": "强制覆盖",
+      "skip": "跳过"
+    }
+  },
+  "errors": {
+    "unknown": "操作失败，请稍后重试",
+    "NETWORK_UNAVAILABLE": "无法连接服务器，请检查网络",
+    "UNAUTHENTICATED": "登录已失效，请重新登录",
+    "INVALID_CREDENTIALS": "用户名或密码错误",
+    "TOO_MANY_ATTEMPTS": "登录失败次数过多，请稍后再试",
+    "PASSWORD_CHANGE_REQUIRED": "请先修改密码",
+    "FORBIDDEN": "你没有执行此操作的权限",
+    "NOT_FOUND": "对象不存在或已删除",
+    "VALIDATION_FAILED": "提交的内容不正确：{message}",
+    "CSRF_FAILED": "页面已过期，请刷新后重试",
+    "INTERNAL_ERROR": "服务器内部错误",
+    "AUTH_FAILED": "认证失败：凭据无效",
+    "ACCESS_DENIED": "访问被拒绝：凭据可能缺少权限",
+    "REPO_NOT_FOUND": "仓库不存在",
+    "HOST_KEY_MISMATCH": "SSH 主机密钥不匹配",
+    "TLS_ERROR": "TLS 证书校验失败",
+    "NETWORK_ERROR": "网络错误",
+    "TIMEOUT": "超时",
+    "NON_FAST_FORWARD": "非快进更新被拒绝",
+    "TARGET_CHANGED": "目标在同步期间被修改",
+    "PUSH_REJECTED": "推送被目标拒绝",
+    "LFS_ERROR": "LFS 错误",
+    "REF_COLLISION": "多个源 Ref 映射到同一个目标",
+    "INVALID_REF_NAME": "Ref 名称无效",
+    "POLICY_DENIED": "访问级别或流向策略不允许",
+    "LEASE_EXPIRED": "Worker 失联，运行超时回收",
+    "CANCELED": "已取消",
+    "UNKNOWN_ERROR": "未识别的 Git 错误",
+    "ALREADY_EXISTS": "名称已被使用",
+    "VERSION_CONFLICT": "内容已被他人修改，请刷新后重试",
+    "PRECONDITION_REQUIRED": "请刷新页面后重试",
+    "RUN_FINISHED": "运行已结束",
+    "TOO_MANY_REQUESTS": "请求过于频繁，请稍后再试",
+    "NO_WORKER": "该区域没有在线的 Worker，暂时无法检测",
+    "JOB_DISABLED": "作业已停用"
+  }
+}

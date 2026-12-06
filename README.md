@@ -53,6 +53,21 @@ uv run code-syncer all-in-one --data-dir ./data --port 8080
 
 首次启动会在标准输出打印初始管理员密码，首次登录后需要修改。
 
+### Web 界面
+
+前端源码在 `web/`，需要 Node.js ≥ 20。构建产物写入
+`src/code_syncer/server/static/`，由 Server 在根路径提供；构建 wheel 前须先构建前端。
+
+```sh
+cd web
+npm ci
+npm run lint && npm run typecheck && npm test
+npm run build
+```
+
+开发时可以运行 `npm run dev`，它把 `/api` 代理到 `http://127.0.0.1:8000`
+（用 `CODE_SYNCER_DEV_BACKEND` 修改）。
+
 ### 配置
 
 全部配置都可以写在 YAML 文件中，用 `--config` 或 `CODE_SYNCER_CONFIG` 指定；

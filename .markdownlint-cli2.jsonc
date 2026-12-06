@@ -1,0 +1,4 @@
+{
+  // Rules live in .markdownlint.jsonc; this only keeps dependencies out of the run.
+  "ignores": ["**/node_modules/**", ".venv/**"]
+}

@@ -41,6 +41,8 @@ build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/code_syncer"]
+# The built Web interface is not in git (design §15.1): build it before the wheel.
+artifacts = ["src/code_syncer/server/static/**"]
 
 [tool.ruff]
 line-length = 100

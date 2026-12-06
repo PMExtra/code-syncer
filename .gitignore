@@ -12,5 +12,8 @@ build/
 # Node
 node_modules/
 
+# Built Web interface (web/ -> npm run build)
+src/code_syncer/server/static/
+
 # Local runtime data
 data/

@@ -1251,6 +1251,30 @@ Server 的网络相关配置（配置方式见第 17 节）：
 | Webhook 接收 | `POST /hooks/{provider}/{public_id}`（不在 `/api/v1` 下） |
 | Worker | `/worker/v1/*`（见第 10 节） |
 
+### 15.1 Web 界面
+
+（`REQ-UI-01`、`REQ-UI-02`、`ADR-0009`）
+
+- 界面是只调用上表 API 的单页应用，没有专用接口。使用 Element Plus 组件库，
+  Pinia 管理会话与当前团队，Vue Router 管理路由。
+- 构建产物输出到 `src/code_syncer/server/static/`（不入库），随 wheel 发布。
+  Server 在 `/assets/*` 提供静态文件；其他不属于 API、Worker 协议、
+  Webhook 接收与健康检查的 `GET` 请求返回 `index.html`，由前端路由处理。
+  未构建前端时这些路径返回 `404`。
+- `index.html` 带内容安全策略：脚本、样式与连接只允许同源；Element Plus 使用
+  行内样式，因此样式额外允许 `'unsafe-inline'`。`index.html` 不缓存，
+  带内容哈希的静态文件长期缓存。
+- 会话使用登录接口设置的 Cookie；写请求带上登录时返回的 CSRF Token。
+  需要修改密码的用户（`/me` 返回 `PASSWORD_CHANGE_REQUIRED`）只能进入改密页面。
+- 文字（`REQ-UI-01`）：
+  - 全部文字来自 vue-i18n 语言资源（`web/src/locales/`），M2 只有 `zh-CN`；
+    ESLint 的 `no-raw-text` 规则禁止模板中直接写文字。
+  - 错误提示按 `error_code` 查找文案（`errors.<CODE>`），找不到时显示 `message`。
+  - 日期、时间与数字使用 `Intl` 按当前语言格式化，Element Plus 的组件文字随之切换。
+  - 语言选择顺序：用户在本浏览器选过的语言、浏览器语言、默认 `zh-CN`；
+    M2 不在服务端保存语言偏好。
+- 质量门禁：`vue-tsc` 类型检查、ESLint、Vitest 单元测试。
+
 ## 16. 技术栈与工程结构
 
 （`ADR-0008`、`ADR-0009`）
@@ -1263,7 +1287,7 @@ Server 的网络相关配置（配置方式见第 17 节）：
 | Git | 系统 `git` CLI ≥ 2.30 与 `git-lfs`（Worker 主机） |
 | 部署配置 | pydantic-settings（YAML 文件与环境变量，见第 17 节） |
 | 前端 | Vue 3 + TypeScript + Vite，构建为静态 SPA，由 Server 托管 |
-| 质量门禁 | `ruff format`、`ruff check`、`mypy --strict`、`pytest`、`markdownlint` |
+| 质量门禁 | `ruff format`、`ruff check`、`mypy --strict`、`pytest`、`markdownlint`；前端 `vue-tsc`、ESLint、Vitest |
 | 交付 | 容器镜像；离线安装包（wheel 与依赖、前端静态资源） |
 
 ```text

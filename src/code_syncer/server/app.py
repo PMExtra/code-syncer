@@ -5,11 +5,12 @@ from __future__ import annotations
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
+from pathlib import Path
 
 from fastapi import FastAPI, Request, Response
 
 from code_syncer import __version__
-from code_syncer.server import migrate
+from code_syncer.server import migrate, spa
 from code_syncer.server.api import admin, auth, hooks, team, worker
 from code_syncer.server.background import BackgroundLoop
 from code_syncer.server.config import Settings
@@ -20,7 +21,9 @@ from code_syncer.server.run_logs import RunLogStore
 from code_syncer.server.security import Vault
 
 
-def create_app(settings: Settings, *, run_migrations: bool = True) -> FastAPI:
+def create_app(
+    settings: Settings, *, run_migrations: bool = True, static_dir: Path = spa.STATIC_DIR
+) -> FastAPI:
     settings.data_dir.mkdir(parents=True, exist_ok=True)
     engine = make_engine(settings.database_url)
     if run_migrations:
@@ -71,4 +74,5 @@ def create_app(settings: Settings, *, run_migrations: bool = True) -> FastAPI:
     install_error_handlers(app)
     for router in (auth.router, admin.router, team.router, worker.router, hooks.router):
         app.include_router(router)
+    spa.install(app, static_dir)  # last: its catch-all route must not shadow the API
     return app
