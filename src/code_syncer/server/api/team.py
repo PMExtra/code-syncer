@@ -56,6 +56,7 @@ from code_syncer.server.schemas import (
 )
 from code_syncer.server.services import jobs as job_service
 from code_syncer.server.services import members as member_service
+from code_syncer.server.services import platform
 from code_syncer.server.services import runs as run_service
 from code_syncer.server.team_scope import Role, TeamContext
 
@@ -130,15 +131,15 @@ def get_credential(credential_id: str, ctx: Ctx) -> CredentialOut:
 @router.post("/credentials", status_code=201)
 def create_credential(body: CredentialIn, ctx: Ctx, vault: VaultDep) -> CredentialOut:
     ctx.require(Role.MAINTAINER)
-    server = ctx.db.get(GitServer, body.git_server_id)
-    if server is None or server.deleted_at is not None:
+    # Locked so that the server cannot be deleted before this credential commits.
+    if not platform.lock_live(ctx.db, GitServer, body.git_server_id):
         raise unprocessable("unknown git server")
     if body.kind not in job_service.SUPPORTED_CREDENTIAL_KINDS:
         raise unprocessable(f"credential kind {body.kind} is not supported yet")
     cred = Credential(
         id=new_id(),
         team_id=ctx.team_id,
-        git_server_id=server.id,
+        git_server_id=body.git_server_id,
         name=body.name,
         kind=body.kind,
         username=body.username,

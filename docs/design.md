@@ -256,7 +256,17 @@ erDiagram
 - 唯一性约束只作用于 `deleted_at IS NULL` 的记录，因此已删除实体的名称可以复用。
 - 删除约束：被启用中作业引用的凭据、仍有凭据或远程仓库的 Git 服务器、
   仍有 Git 服务器或 Worker 的网络区域，都 MUST NOT 被删除（`422`）。
-  删除作业时取消其排队中的运行，执行中的运行照常完成；删除团队时停用其全部作业。
+  这里只计未删除的引用方：已删除团队的凭据、已删除作业的远程仓库不阻止删除。
+  删除作业时取消其排队中的运行，执行中的运行照常完成。
+- 删除团队时停用其全部作业并取消排队中的运行，执行中的运行照常完成；
+  成员关系保留，但已删除的团队不再出现在成员的团队列表中。作业保存与团队删除
+  互斥；即使有运行在删除提交前已经入队，已删除团队的运行也不会被领取。
+- 删除用户时同时删除其登录会话与团队成员关系。用户不能删除自己；
+  删除、停用或取消平台管理员身份都 MUST NOT 让系统失去最后一名启用状态的
+  平台管理员（`422`）。停用用户或重置其密码同样使其全部会话失效。
+  删除用户可能让团队失去所有者，平台管理员可以随后为团队指定新的所有者。
+- 删除 Worker 时吊销其 Token；它正在执行的运行在租约到期后按第 9.3 节回收。
+  内置 Worker 不能删除（`422`）。
 - 变更历史（`REQ-AUD-03`）是 `RefResult` 中
   `status = success 且 action ∈ create / update / force_update / delete`
   的记录视图，不单独建表。
@@ -715,7 +725,8 @@ stateDiagram-v2
 - 平台管理员创建 Worker，系统生成一次性展示的 Worker Token
   （256 位随机数，只保存摘要）。
 - Worker 使用 `Authorization: Bearer <token>` 调用所有 `/worker/v1/*` 接口。
-  Token 可以轮换，Worker 可以暂停或停用。
+  Token 可以轮换（签发新 Token 后旧 Token 立即失效），Worker 可以暂停
+  （不再领取新运行）或停用（拒绝其全部请求）。
 - 跨主机部署时 MUST 使用 HTTPS，证书校验模式见第 12.3 节。
 - **内置 Worker**：`all-in-one` 启动时确保存在一个名为 `builtin` 的 Worker，
   它覆盖全部网络区域（`all_zones = true`），只能由 `all-in-one` 使用。
@@ -1072,7 +1083,7 @@ Server 的网络相关配置（配置方式见第 17 节）：
 | 范围 | 资源 |
 | --- | --- |
 | 认证 | `/auth/login`、`/auth/logout`、`/auth/password`、`/me` |
-| 平台管理 | `/admin/teams`（含配额）、`/admin/teams/{team}/members`、`/admin/runs`、`/admin/users`、`/admin/zones`、`/admin/zone-flow-policies`、`/admin/git-servers`、`/admin/git-servers/{id}/team-access`、`/admin/workers`、`/admin/audit-logs` |
+| 平台管理 | `/admin/teams`（含配额）、`/admin/teams/{team}/members`、`/admin/runs`、`/admin/users`（含 `POST /admin/users/{id}/password` 重置密码）、`/admin/zones`、`/admin/zone-flow-policies`、`/admin/git-servers`、`/admin/git-servers/{id}/team-access`、`/admin/workers`（含 `POST /admin/workers/{id}/token` 轮换 Token）、`/admin/audit-logs` |
 | 团队 | `/teams/{team}/members`、`/credentials`、`/credential-inspections`、`/git-servers`（含本团队访问级别） |
 | 作业 | `/teams/{team}/jobs`、`/jobs/{id}/webhook`、`/jobs/{id}/revisions` |
 | 触发 | `POST /teams/{team}/jobs/{id}/sync`（可选 `refs`）、`POST /teams/{team}/sync`（批量）、`POST /jobs/{id}/preview` 与 `POST /jobs/{id}/dry-run`（P1） |

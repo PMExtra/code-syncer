@@ -22,7 +22,7 @@ from code_syncer.core.rules import (
 )
 from code_syncer.core.snapshot import content_hash
 from code_syncer.server import audit
-from code_syncer.server.errors import ApiError, unprocessable
+from code_syncer.server.errors import ApiError, not_found, unprocessable
 from code_syncer.server.models import (
     Credential,
     GitServer,
@@ -30,9 +30,11 @@ from code_syncer.server.models import (
     JobRemote,
     SyncJob,
     SyncRule,
+    Team,
     utcnow,
 )
 from code_syncer.server.schemas import JobIn, JobOut, RemoteOut, RuleOut
+from code_syncer.server.services import platform
 from code_syncer.server.services import runs as run_service
 from code_syncer.server.team_scope import TeamContext
 
@@ -285,6 +287,9 @@ def save_job(
         if expected_version is None:
             raise ValueError("expected_version is required when replacing a job")
         check_version(job, expected_version)
+    # Serialized with team deletion (design §4.3): a deleted team gets no job back.
+    if not platform.lock_live(ctx.db, Team, ctx.team_id):
+        raise not_found("team")
     paths = _validate(ctx, data)
     creating = job is None
     if job is None:

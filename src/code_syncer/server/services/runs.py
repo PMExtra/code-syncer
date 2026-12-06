@@ -32,6 +32,7 @@ from code_syncer.server.models import (
     Run,
     RunTrigger,
     SyncJob,
+    Team,
     Worker,
     new_id,
     utcnow,
@@ -196,11 +197,13 @@ def claim(
     queue = (
         select(Run.id, Run.created_at, Run.job_id)
         .join(SyncJob, SyncJob.id == Run.job_id)
+        .join(Team, Team.id == Run.team_id)
         .where(
             Run.status == RunStatus.QUEUED,
             or_(Run.not_before.is_(None), Run.not_before <= now),
             SyncJob.deleted_at.is_(None),
             SyncJob.enabled.is_(True),
+            Team.deleted_at.is_(None),
             Run.job_id.not_in(busy),
         )
         .order_by(Run.created_at, Run.id)

@@ -69,6 +69,17 @@ class UserIn(BaseModel):
     is_platform_admin: bool = False
 
 
+class UserUpdate(BaseModel):
+    display_name: str | None = None
+    email: str | None = None
+    is_platform_admin: bool | None = None
+    status: Literal["active", "disabled"] | None = None
+
+
+class PasswordResetOut(BaseModel):
+    password: str
+
+
 class UserCreatedOut(BaseModel):
     user: UserOut
     initial_password: str
@@ -77,6 +88,10 @@ class UserCreatedOut(BaseModel):
 class TeamIn(BaseModel):
     slug: str = Slug
     name: str = Field(min_length=1, max_length=200)
+
+
+class TeamUpdate(BaseModel):
+    name: str | None = Field(default=None, min_length=1, max_length=200)
 
 
 class TeamOut(OrmModel):
@@ -121,6 +136,11 @@ class ZoneIn(BaseModel):
     description: str = ""
 
 
+class ZoneUpdate(BaseModel):
+    name: str | None = Field(default=None, min_length=1, max_length=100)
+    description: str | None = None
+
+
 class ZoneOut(OrmModel):
     id: str
     name: str
@@ -138,6 +158,17 @@ class GitServerIn(BaseModel):
     default_access: Access = "hidden"
 
 
+class GitServerUpdate(BaseModel):
+    name: str | None = Field(default=None, min_length=1, max_length=100)
+    provider: Literal["gitlab", "generic"] | None = None
+    http_url: str | None = None
+    ssh_url: str | None = None
+    zone_id: str | None = None
+    ca_bundle: str | None = None
+    ssh_known_hosts: str | None = None
+    default_access: Access | None = None
+
+
 class GitServerOut(OrmModel):
     id: str
     name: str
@@ -152,6 +183,17 @@ class WorkerIn(BaseModel):
     name: str = Name
     zone_ids: list[str] = []
     max_concurrency: int = Field(default=4, ge=1, le=64)
+
+
+class WorkerUpdate(BaseModel):
+    name: str | None = Field(default=None, min_length=1, max_length=100)
+    zone_ids: list[str] | None = None
+    max_concurrency: int | None = Field(default=None, ge=1, le=64)
+    status: Literal["active", "paused", "disabled"] | None = None
+
+
+class WorkerTokenOut(BaseModel):
+    token: str
 
 
 class WorkerOut(OrmModel):

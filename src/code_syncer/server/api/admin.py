@@ -19,19 +19,26 @@ from code_syncer.server.schemas import (
     AdminRunOut,
     GitServerIn,
     GitServerOut,
+    GitServerUpdate,
     MemberIn,
     MemberOut,
     Page,
+    PasswordResetOut,
     TeamIn,
     TeamOut,
+    TeamUpdate,
     UserCreatedOut,
     UserIn,
     UserOut,
+    UserUpdate,
     WorkerCreatedOut,
     WorkerIn,
     WorkerOut,
+    WorkerTokenOut,
+    WorkerUpdate,
     ZoneIn,
     ZoneOut,
+    ZoneUpdate,
 )
 from code_syncer.server.security import (
     generate_password,
@@ -40,6 +47,7 @@ from code_syncer.server.security import (
     token_digest,
 )
 from code_syncer.server.services import members as member_service
+from code_syncer.server.services import platform
 
 router = APIRouter(prefix="/api/v1/admin", tags=["admin"])
 
@@ -57,6 +65,29 @@ def _live(db: Session, model: Any, object_id: str, what: str) -> Any:
     if row is None or row.deleted_at is not None:
         raise not_found(what)
     return row
+
+
+def _reject_nulls(fields: dict[str, Any], nullable: frozenset[str] = frozenset()) -> None:
+    for name, value in fields.items():
+        if value is None and name not in nullable:
+            raise unprocessable(f"{name} cannot be null")
+
+
+def _patch(row: Any, fields: dict[str, Any], nullable: frozenset[str] = frozenset()) -> None:
+    """Apply the fields a PATCH body set; ``null`` only where the column allows it."""
+    _reject_nulls(fields, nullable)
+    for name, value in fields.items():
+        setattr(row, name, value)
+
+
+def _user_audit(user: User) -> dict[str, Any]:
+    return {
+        "username": user.username,
+        "display_name": user.display_name,
+        "email": user.email,
+        "is_platform_admin": user.is_platform_admin,
+        "status": user.status,
+    }
 
 
 @router.get("/users")
@@ -90,6 +121,53 @@ def create_user(body: UserIn, auth: AdminAuth, db: Db) -> UserCreatedOut:
     return UserCreatedOut(user=UserOut.model_validate(user), initial_password=password)
 
 
+@router.patch("/users/{user_id}")
+def update_user(user_id: str, body: UserUpdate, auth: AdminAuth, db: Db) -> UserOut:
+    user: User = _live(db, User, user_id, "user")
+    fields = body.model_dump(exclude_unset=True)
+    before = _user_audit(user)
+    platform.keep_an_admin(
+        db,
+        user,
+        admin=fields.get("is_platform_admin", user.is_platform_admin) is not False,
+        active=fields.get("status", user.status) != "disabled",
+    )
+    _patch(user, fields)
+    if user.status != "active":
+        platform.drop_sessions(db, user)
+    if _user_audit(user) != before:
+        audit.record(
+            db,
+            "user.update",
+            "user",
+            user.id,
+            actor_user_id=auth.user.id,
+            before=before,
+            after=_user_audit(user),
+        )
+    db.commit()
+    return UserOut.model_validate(user)
+
+
+@router.post("/users/{user_id}/password")
+def reset_user_password(user_id: str, auth: AdminAuth, db: Db) -> PasswordResetOut:
+    """Issue a new one-time password; the user must change it and is signed out."""
+    user: User = _live(db, User, user_id, "user")
+    password = generate_password()
+    user.password_hash = hash_password(password)
+    user.must_change_password = True
+    platform.drop_sessions(db, user)
+    audit.record(db, "user.reset_password", "user", user.id, actor_user_id=auth.user.id)
+    db.commit()
+    return PasswordResetOut(password=password)
+
+
+@router.delete("/users/{user_id}", status_code=204)
+def delete_user(user_id: str, auth: AdminAuth, db: Db) -> None:
+    platform.delete_user(db, _live(db, User, user_id, "user"), actor_user_id=auth.user.id)
+    db.commit()
+
+
 @router.get("/teams")
 def list_teams(auth: AdminAuth, db: Db) -> Page[TeamOut]:
     rows = db.scalars(select(Team).where(Team.deleted_at.is_(None)).order_by(Team.slug))
@@ -119,6 +197,31 @@ def _team_by_slug(db: Session, slug: str) -> Team:
     if team is None:
         raise not_found("team")
     return team
+
+
+@router.patch("/teams/{slug}")
+def update_team(slug: str, body: TeamUpdate, auth: AdminAuth, db: Db) -> TeamOut:
+    team = _team_by_slug(db, slug)
+    before = {"slug": team.slug, "name": team.name}
+    _patch(team, body.model_dump(exclude_unset=True))
+    audit.record(
+        db,
+        "team.update",
+        "team",
+        team.id,
+        actor_user_id=auth.user.id,
+        team_id=team.id,
+        before=before,
+        after={"slug": team.slug, "name": team.name},
+    )
+    db.commit()
+    return TeamOut.model_validate(team)
+
+
+@router.delete("/teams/{slug}", status_code=204)
+def delete_team(slug: str, auth: AdminAuth, db: Db) -> None:
+    platform.delete_team(db, _team_by_slug(db, slug), actor_user_id=auth.user.id)
+    db.commit()
 
 
 @router.get("/teams/{slug}/members")
@@ -220,6 +323,30 @@ def create_zone(body: ZoneIn, auth: AdminAuth, db: Db) -> ZoneOut:
     return ZoneOut.model_validate(zone)
 
 
+@router.patch("/zones/{zone_id}")
+def update_zone(zone_id: str, body: ZoneUpdate, auth: AdminAuth, db: Db) -> ZoneOut:
+    zone: Zone = _live(db, Zone, zone_id, "zone")
+    before = ZoneOut.model_validate(zone).model_dump()
+    _patch(zone, body.model_dump(exclude_unset=True))
+    audit.record(
+        db,
+        "zone.update",
+        "zone",
+        zone.id,
+        actor_user_id=auth.user.id,
+        before=before,
+        after=ZoneOut.model_validate(zone).model_dump(),
+    )
+    _commit_unique(db, "zone")
+    return ZoneOut.model_validate(zone)
+
+
+@router.delete("/zones/{zone_id}", status_code=204)
+def delete_zone(zone_id: str, auth: AdminAuth, db: Db) -> None:
+    platform.delete_zone(db, _live(db, Zone, zone_id, "zone"), actor_user_id=auth.user.id)
+    db.commit()
+
+
 @router.get("/git-servers")
 def list_git_servers(auth: AdminAuth, db: Db) -> Page[GitServerOut]:
     rows = db.scalars(
@@ -228,9 +355,10 @@ def list_git_servers(auth: AdminAuth, db: Db) -> Page[GitServerOut]:
     return Page(items=[GitServerOut.model_validate(s) for s in rows])
 
 
-@router.post("/git-servers", status_code=201)
-def create_git_server(body: GitServerIn, auth: AdminAuth, db: Db) -> GitServerOut:
-    _live(db, Zone, body.zone_id, "zone")
+def _check_git_server(db: Db, body: GitServerIn) -> None:
+    # Locked so that the zone cannot be deleted before this server commits.
+    if not platform.lock_live(db, Zone, body.zone_id):
+        raise not_found("zone")
     if not body.http_url and not body.ssh_url:
         raise unprocessable("an HTTP(S) or SSH URL is required")
     if body.http_url and not body.http_url.startswith(("https://", "http://")):
@@ -240,6 +368,11 @@ def create_git_server(body: GitServerIn, auth: AdminAuth, db: Db) -> GitServerOu
         raise unprocessable("a CA bundle requires an https:// URL")
     if body.http_url and "@" in body.http_url.split("://", 1)[1].split("/", 1)[0]:
         raise unprocessable("http_url must not contain credentials")
+
+
+@router.post("/git-servers", status_code=201)
+def create_git_server(body: GitServerIn, auth: AdminAuth, db: Db) -> GitServerOut:
+    _check_git_server(db, body)
     server = GitServer(**body.model_dump())
     db.add(server)
     _commit_unique(db, "git server")
@@ -255,16 +388,63 @@ def create_git_server(body: GitServerIn, auth: AdminAuth, db: Db) -> GitServerOu
     return GitServerOut.model_validate(server)
 
 
+@router.patch("/git-servers/{server_id}")
+def update_git_server(
+    server_id: str, body: GitServerUpdate, auth: AdminAuth, db: Db
+) -> GitServerOut:
+    server: GitServer = _live(db, GitServer, server_id, "git server")
+    before = GitServerOut.model_validate(server).model_dump()
+    fields = body.model_dump(exclude_unset=True)
+    nullable = frozenset({"http_url", "ssh_url", "ca_bundle", "ssh_known_hosts"})
+    _reject_nulls(fields, nullable)
+    current = {name: getattr(server, name) for name in GitServerIn.model_fields}
+    _check_git_server(db, GitServerIn.model_validate(current | fields))  # as it will be
+    _patch(server, fields, nullable)
+    audit.record(
+        db,
+        "git_server.update",
+        "git_server",
+        server.id,
+        actor_user_id=auth.user.id,
+        before=before,
+        after=GitServerOut.model_validate(server).model_dump(),
+    )
+    _commit_unique(db, "git server")
+    return GitServerOut.model_validate(server)
+
+
+@router.delete("/git-servers/{server_id}", status_code=204)
+def delete_git_server(server_id: str, auth: AdminAuth, db: Db) -> None:
+    server = _live(db, GitServer, server_id, "git server")
+    platform.delete_git_server(db, server, actor_user_id=auth.user.id)
+    db.commit()
+
+
 @router.get("/workers")
 def list_workers(auth: AdminAuth, db: Db) -> Page[WorkerOut]:
     rows = db.scalars(select(Worker).where(Worker.deleted_at.is_(None)).order_by(Worker.name))
     return Page(items=[WorkerOut.model_validate(w) for w in rows])
 
 
+def _lock_zones(db: Db, zone_ids: list[str]) -> None:
+    # Locked so that the zones cannot be deleted before this worker commits.
+    for zone_id in sorted(set(zone_ids)):
+        if not platform.lock_live(db, Zone, zone_id):
+            raise not_found("zone")
+
+
+def _worker_audit(worker: Worker) -> dict[str, Any]:
+    return {
+        "name": worker.name,
+        "zones": worker.zones,
+        "max_concurrency": worker.max_concurrency,
+        "status": worker.status,
+    }
+
+
 @router.post("/workers", status_code=201)
 def create_worker(body: WorkerIn, auth: AdminAuth, db: Db) -> WorkerCreatedOut:
-    for zone_id in body.zone_ids:
-        _live(db, Zone, zone_id, "zone")
+    _lock_zones(db, body.zone_ids)
     token = generate_token()
     worker = Worker(
         name=body.name,
@@ -284,3 +464,51 @@ def create_worker(body: WorkerIn, auth: AdminAuth, db: Db) -> WorkerCreatedOut:
     )
     db.commit()
     return WorkerCreatedOut(worker=WorkerOut.model_validate(worker), token=token)
+
+
+@router.patch("/workers/{worker_id}")
+def update_worker(worker_id: str, body: WorkerUpdate, auth: AdminAuth, db: Db) -> WorkerOut:
+    worker: Worker = _live(db, Worker, worker_id, "worker")
+    fields = body.model_dump(exclude_unset=True)
+    if worker.builtin and (
+        fields.get("name", worker.name) != worker.name or fields.get("zone_ids") not in (None, [])
+    ):
+        raise unprocessable("the built-in worker keeps its name and covers every zone")
+    before = _worker_audit(worker)
+    if "zone_ids" in fields:
+        zone_ids = fields.pop("zone_ids")
+        if zone_ids is None:
+            raise unprocessable("zone_ids cannot be null")
+        _lock_zones(db, zone_ids)
+        worker.zones = sorted(set(zone_ids))
+    _patch(worker, fields)
+    audit.record(
+        db,
+        "worker.update",
+        "worker",
+        worker.id,
+        actor_user_id=auth.user.id,
+        before=before,
+        after=_worker_audit(worker),
+    )
+    _commit_unique(db, "worker")
+    return WorkerOut.model_validate(worker)
+
+
+@router.post("/workers/{worker_id}/token")
+def rotate_worker_token(worker_id: str, auth: AdminAuth, db: Db) -> WorkerTokenOut:
+    """Issue a new token; the old one stops working at once (design §10.1)."""
+    worker: Worker = _live(db, Worker, worker_id, "worker")
+    if worker.builtin:
+        raise unprocessable("the built-in worker's token is issued by all-in-one")
+    token = generate_token()
+    worker.token_hash = token_digest(token)
+    audit.record(db, "worker.rotate_token", "worker", worker.id, actor_user_id=auth.user.id)
+    db.commit()
+    return WorkerTokenOut(token=token)
+
+
+@router.delete("/workers/{worker_id}", status_code=204)
+def delete_worker(worker_id: str, auth: AdminAuth, db: Db) -> None:
+    platform.delete_worker(db, _live(db, Worker, worker_id, "worker"), actor_user_id=auth.user.id)
+    db.commit()
