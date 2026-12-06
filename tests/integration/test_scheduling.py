@@ -215,13 +215,13 @@ def test_claim_reads_context_a_chunk_at_a_time(
     for i in range(15):
         zones.sync(zones.job(f"j{i}"))
     sizes: list[int] = []
-    load = run_service._ClaimContext.load.__func__  # type: ignore[attr-defined]
+    load = run_service.ClaimContext.load.__func__  # type: ignore[attr-defined]
 
-    def recording(cls: Any, db: Any, candidates: list[Any]) -> Any:
-        sizes.append(len(candidates))
-        return load(cls, db, candidates)
+    def recording(cls: Any, db: Any, job_ids: set[str]) -> Any:
+        sizes.append(len(job_ids))
+        return load(cls, db, job_ids)
 
-    monkeypatch.setattr(run_service._ClaimContext, "load", classmethod(recording))
+    monkeypatch.setattr(run_service.ClaimContext, "load", classmethod(recording))
     assert len(platform.agent.client.claim(1)) == 1
     assert sizes == [run_service.CLAIM_CHUNK_MIN]
 
@@ -262,7 +262,7 @@ def test_claim_uses_a_revision_saved_after_the_page_was_read(
     """REQ-EXE-01: the run executes the configuration current when it is claimed."""
     job_id = zones.job("j")
     zones.sync(job_id)
-    load = run_service._ClaimContext.load.__func__  # type: ignore[attr-defined]
+    load = run_service.ClaimContext.load.__func__  # type: ignore[attr-defined]
     saved: list[bool] = []
 
     def then_someone_saves(cls: Any, db: Any, candidates: list[Any]) -> Any:
@@ -286,7 +286,7 @@ def test_claim_uses_a_revision_saved_after_the_page_was_read(
                 other.commit()
         return context
 
-    monkeypatch.setattr(run_service._ClaimContext, "load", classmethod(then_someone_saves))
+    monkeypatch.setattr(run_service.ClaimContext, "load", classmethod(then_someone_saves))
     [spec] = platform.agent.client.claim(1)
     assert (spec.revision, spec.timeout_seconds) == (2, 777)
 

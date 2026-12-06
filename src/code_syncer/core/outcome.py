@@ -6,7 +6,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 
-from code_syncer.core.errors import ErrorCode, retry_limit
+from code_syncer.core.errors import RETRYABLE, ErrorCode, retry_limit
 from code_syncer.core.plan import CHANGE_ACTIONS, ItemStatus, PlanItem
 
 
@@ -88,6 +88,27 @@ def decide_retry(
     if "" in refs:
         return RetryDecision(True, scope, delay)
     return RetryDecision(True, sorted(refs), delay)
+
+
+def source_settled(
+    status: RunStatus, run_error: ErrorCode | None, items: Sequence[PlanItem]
+) -> bool:
+    """Whether a run left nothing of what it read from the source to try again.
+
+    True when it succeeded, or when nothing that failed is known to pass on its own
+    (e.g. refs rejected as non-fast-forward, or an error no pattern explains). A run
+    with transient failures (``RETRYABLE``) has not settled: polling must still see
+    the source as changed once the automatic retries are used up (design §9.5). The
+    error codes alone decide, not how many retries are configured.
+
+    A run that was canceled or aborted on a run-level error did not get through what
+    it read (a worker reports no fingerprint for those anyway).
+    """
+    if status is RunStatus.SUCCEEDED:
+        return True
+    if status not in (RunStatus.PARTIAL, RunStatus.FAILED) or run_error is not None:
+        return False
+    return not any(i.status is ItemStatus.FAILED and i.reason_code in RETRYABLE for i in items)
 
 
 def merge_scope(a: list[str] | None, b: list[str] | None) -> list[str] | None:

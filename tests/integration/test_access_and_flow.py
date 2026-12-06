@@ -281,7 +281,7 @@ def test_denial_is_confirmed_on_fresh_policy_facts(
     job = world.save("j", "ext")["job"]["id"]
     deny = world.policy("inner", "outer", "deny")
     run = p.api.post(f"{ALPHA}/jobs/{job}/sync", {}, expect=202)["run_id"]
-    load = run_service._ClaimContext.load
+    load = run_service.ClaimContext.load
     calls: list[int] = []
 
     def load_then_relax(db: Any, candidates: Any) -> Any:
@@ -295,7 +295,7 @@ def test_denial_is_confirmed_on_fresh_policy_facts(
         calls.append(1)
         return context
 
-    monkeypatch.setattr(run_service._ClaimContext, "load", load_then_relax)
+    monkeypatch.setattr(run_service.ClaimContext, "load", load_then_relax)
     assert [s.run_id for s in p.agent.client.claim(1)] == [run]
 
 

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import logging
+
 from fastapi import APIRouter
 
 from code_syncer.core.protocol import (
@@ -11,11 +13,16 @@ from code_syncer.core.protocol import (
     LeaseRequest,
     LeaseResponse,
     LogRequest,
+    ProbeReport,
+    ProbeResultResponse,
     RunResultReport,
     RunResultResponse,
 )
 from code_syncer.server.deps import Db, LogsDep, SettingsDep, VaultDep, WorkerDep
+from code_syncer.server.services import probes as probe_service
 from code_syncer.server.services import runs as run_service
+
+log = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/worker/v1", tags=["worker"])
 
@@ -39,7 +46,24 @@ def claim(
 ) -> ClaimResponse:
     runs = run_service.claim(db, worker, body.max_runs, settings, vault, logs)
     db.commit()
-    return ClaimResponse(runs=runs)
+    try:
+        probes = probe_service.claim_probes(db, worker, body.max_probes, settings, vault)
+    except Exception:
+        if not runs:
+            raise
+        # The runs are claimed and committed: they must reach the worker regardless.
+        log.exception("cannot lease probes; handing out the claimed runs alone")
+        db.rollback()
+        probes = []
+    return ClaimResponse(runs=runs, probes=probes)
+
+
+@router.post("/probes/{job_id}/result")
+def report_probe(job_id: str, body: ProbeReport, worker: WorkerDep, db: Db) -> ProbeResultResponse:
+    del worker  # authenticates the call; the lease token names the probe
+    triggered = probe_service.report_probe(db, job_id, body)
+    db.commit()
+    return ProbeResultResponse(triggered=triggered)
 
 
 @router.post("/runs/{run_id}/lease")

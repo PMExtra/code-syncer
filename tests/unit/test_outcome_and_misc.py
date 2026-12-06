@@ -1,5 +1,12 @@
 from code_syncer.core.errors import ErrorCode, classify_git_error, match_git_error
-from code_syncer.core.outcome import RunStatus, decide_retry, has_changes, merge_scope, run_outcome
+from code_syncer.core.outcome import (
+    RunStatus,
+    decide_retry,
+    has_changes,
+    merge_scope,
+    run_outcome,
+    source_settled,
+)
 from code_syncer.core.plan import Action, ItemStatus, PlanItem
 from code_syncer.core.redact import redact
 from code_syncer.core.snapshot import content_hash
@@ -216,3 +223,19 @@ def test_req_exe_03_one_retryable_failure_of_a_ref_is_enough() -> None:
     for items in (two_targets, two_targets[::-1]):
         d = decide_retry(RunStatus.FAILED, None, items, attempt=0)
         assert d.retry and d.scope == ["refs/heads/a"] and not d.streak_over
+
+
+def test_req_trg_02_only_a_settled_run_may_record_the_source_fingerprint() -> None:
+    """design §9.5: transient failures stay visible to polling; failures that would
+    only repeat, unrecognised ones included, do not start a run at every probe."""
+    ok = item(ItemStatus.SUCCESS)
+    rejected = item(ItemStatus.FAILED, code=ErrorCode.NON_FAST_FORWARD)
+    unknown = item(ItemStatus.FAILED, code=ErrorCode.UNKNOWN_ERROR)
+    mendable = item(ItemStatus.FAILED, code=ErrorCode.NETWORK_ERROR)
+    assert source_settled(RunStatus.SUCCEEDED, None, [ok])
+    assert source_settled(RunStatus.PARTIAL, None, [ok, rejected, unknown])
+    assert not source_settled(RunStatus.FAILED, ErrorCode.UNKNOWN_ERROR, [])
+    assert not source_settled(RunStatus.FAILED, ErrorCode.AUTH_FAILED, [rejected])
+    assert not source_settled(RunStatus.PARTIAL, None, [ok, rejected, mendable])
+    assert not source_settled(RunStatus.FAILED, ErrorCode.NETWORK_ERROR, [])
+    assert not source_settled(RunStatus.CANCELED, ErrorCode.CANCELED, [])

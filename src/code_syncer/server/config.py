@@ -41,6 +41,7 @@ class Settings:
     database_url: str = ""
     key_version: int = 1
     lease_seconds: int = 90
+    probe_lease_seconds: int = 120  # design §9.5
     retry_max_attempts: int = 3
     retry_base_seconds: float = 10.0
     reaper_interval_seconds: float = 5.0

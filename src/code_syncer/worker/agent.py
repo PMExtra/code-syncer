@@ -11,11 +11,12 @@ from pathlib import Path
 import httpx
 
 from code_syncer.core.errors import ErrorCode
-from code_syncer.core.protocol import RunResultReport, RunSpec
+from code_syncer.core.protocol import ProbeSpec, RunResultReport, RunSpec
 from code_syncer.core.redact import redact
 from code_syncer.worker.client import LeaseLost, ProtocolError, WorkerClient
 from code_syncer.worker.executor import RunExecutor
 from code_syncer.worker.git import Control, GitSession
+from code_syncer.worker.probe import run_probe
 
 log = logging.getLogger(__name__)
 
@@ -55,15 +56,18 @@ class WorkerAgent:
         cache_root: Path,
         *,
         max_concurrency: int = 4,
+        max_probes: int = 4,
         poll_seconds: float = 2.0,
     ) -> None:
         self.client = client
         self.cache_root = cache_root
         self.max_concurrency = max_concurrency
+        self.max_probes = max_probes  # concurrent polling probes, apart from runs
         self.poll_seconds = poll_seconds
         self.report_retry_max_seconds = 30.0
         self.report_give_up_seconds = 300.0
         self._active = 0
+        self._probing = 0
         self._lock = threading.Lock()
 
     def run_once(self) -> int:
@@ -73,9 +77,29 @@ class WorkerAgent:
             self.execute(spec)
         return len(specs)
 
+    def probe_once(self) -> int:
+        """Claim and run polling probes synchronously; returns how many ran."""
+        probes = self.client.claim_work(0, self.max_probes).probes
+        for spec in probes:
+            self.probe(spec)
+        return len(probes)
+
+    def probe(self, spec: ProbeSpec) -> None:
+        """One probe, reported once: a lost report is retried an interval later."""
+        report = run_probe(spec)
+        try:
+            self.client.report_probe(spec.job_id, report)
+        except LeaseLost:
+            log.info("probe of job %s outlived its lease; dropped", spec.job_id)
+        except (httpx.HTTPError, ProtocolError) as exc:
+            log.warning("probe report for job %s failed: %s", spec.job_id, exc)
+
     def run_forever(self, stop: threading.Event) -> None:
         last_heartbeat = 0.0
-        with ThreadPoolExecutor(self.max_concurrency, thread_name_prefix="run") as pool:
+        with (
+            ThreadPoolExecutor(self.max_concurrency, thread_name_prefix="run") as pool,
+            ThreadPoolExecutor(max(1, self.max_probes), thread_name_prefix="probe") as probes,
+        ):
             while not stop.is_set():
                 try:
                     if time.monotonic() - last_heartbeat > 30:
@@ -83,8 +107,10 @@ class WorkerAgent:
                         last_heartbeat = time.monotonic()
                     with self._lock:
                         free = self.max_concurrency - self._active
-                    if free > 0:
-                        for spec in self.client.claim(free):
+                        free_probes = self.max_probes - self._probing
+                    if free > 0 or free_probes > 0:
+                        work = self.client.claim_work(max(free, 0), max(free_probes, 0))
+                        for spec in work.runs:
                             with self._lock:
                                 self._active += 1
                             try:
@@ -93,6 +119,15 @@ class WorkerAgent:
                                 with self._lock:  # never ran: give its slot back
                                     self._active -= 1
                                 raise
+                        for probe in work.probes:
+                            with self._lock:
+                                self._probing += 1
+                            try:
+                                probes.submit(self._probe_counted, probe)
+                            except BaseException:
+                                with self._lock:
+                                    self._probing -= 1
+                                raise
                 except (httpx.HTTPError, LeaseLost, ProtocolError) as exc:
                     log.warning("server unreachable: %s", exc)
                 except Exception:
@@ -100,6 +135,15 @@ class WorkerAgent:
                     # quietly stopped claiming looks healthy but runs nothing.
                     log.exception("claim loop iteration failed")
                 stop.wait(self.poll_seconds)
+
+    def _probe_counted(self, spec: ProbeSpec) -> None:
+        try:
+            self.probe(spec)
+        except Exception:
+            log.exception("probe of job %s failed unexpectedly", spec.job_id)
+        finally:
+            with self._lock:
+                self._probing -= 1
 
     def _execute_counted(self, spec: RunSpec) -> None:
         try:

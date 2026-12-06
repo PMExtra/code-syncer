@@ -11,6 +11,7 @@ import pytest
 
 from code_syncer.core.errors import ErrorCode
 from code_syncer.core.protocol import (
+    ClaimResponse,
     CredentialSpec,
     LeaseResponse,
     RemoteSpec,
@@ -225,9 +226,9 @@ def test_claimed_run_that_cannot_be_started_gives_its_slot_back(
         def heartbeat(self, running: int) -> None:
             pass
 
-        def claim(self, max_runs: int) -> list[RunSpec]:
+        def claim_work(self, max_runs: int, max_probes: int) -> ClaimResponse:
             stop.set()
-            return [_spec()]
+            return ClaimResponse(runs=[_spec()])
 
     class BrokenPool:
         def __init__(self, *_: Any, **__: Any) -> None:

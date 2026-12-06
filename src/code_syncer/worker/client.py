@@ -19,6 +19,8 @@ from code_syncer.core.protocol import (
     LeaseRequest,
     LeaseResponse,
     LogRequest,
+    ProbeReport,
+    ProbeResultResponse,
     RunResultReport,
     RunResultResponse,
     RunSpec,
@@ -86,8 +88,18 @@ class WorkerClient:
         )
 
     def claim(self, max_runs: int) -> list[RunSpec]:
-        response = self._post("/worker/v1/claim", ClaimRequest(max_runs=max_runs))
-        return _parse(response, ClaimResponse).runs
+        return self.claim_work(max_runs, 0).runs
+
+    def claim_work(self, max_runs: int, max_probes: int) -> ClaimResponse:
+        """Runs and polling probes (design §9.5) in one request."""
+        response = self._post(
+            "/worker/v1/claim", ClaimRequest(max_runs=max_runs, max_probes=max_probes)
+        )
+        return _parse(response, ClaimResponse)
+
+    def report_probe(self, job_id: str, report: ProbeReport) -> ProbeResultResponse:
+        response = self._post(f"/worker/v1/probes/{job_id}/result", report)
+        return _parse(response, ProbeResultResponse)
 
     def renew(self, run_id: str, lease_token: str) -> LeaseResponse:
         response = self._post(

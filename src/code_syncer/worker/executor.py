@@ -18,7 +18,13 @@ from code_syncer.core.plan import (
     compute_plan,
     source_candidates,
 )
-from code_syncer.core.protocol import RefResultReport, RemoteSpec, RunResultReport, RunSpec
+from code_syncer.core.protocol import (
+    RefResultReport,
+    RemoteSpec,
+    RuleSpec,
+    RunResultReport,
+    RunSpec,
+)
 from code_syncer.core.refs import is_valid_ref_name
 from code_syncer.core.rules import Rule, make_rule
 from code_syncer.worker.git import Canceled, GitError, GitSession, is_plain_http
@@ -30,12 +36,12 @@ PUSH_BATCH = 100
 FETCH_ATTEMPTS = 3
 
 
-def _rules(spec: RunSpec) -> list[Rule]:
+def make_rules(specs: Iterable[RuleSpec]) -> list[Rule]:
     return [
         make_rule(
             r.key, r.source_pattern, r.target_pattern, r.excludes, r.non_ff, r.prune, r.targets
         )
-        for r in spec.rules
+        for r in specs
     ]
 
 
@@ -214,7 +220,7 @@ class RunExecutor:
     # -- main --
 
     def execute(self) -> RunResultReport:
-        rules = _rules(self.spec)
+        rules = make_rules(self.spec.rules)
         for remote in self.spec.remotes:
             if is_plain_http(remote):
                 self.git.log(

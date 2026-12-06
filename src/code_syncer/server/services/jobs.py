@@ -7,9 +7,11 @@ from __future__ import annotations
 
 from collections import Counter
 from collections.abc import Sequence
+from datetime import timedelta
 from typing import Any
 
 from sqlalchemy import func, select, update
+from sqlalchemy.orm import Session
 from sqlalchemy.orm.attributes import set_committed_value
 
 from code_syncer.core.policy import Access
@@ -34,7 +36,7 @@ from code_syncer.server.models import (
     Team,
     utcnow,
 )
-from code_syncer.server.schemas import JobIn, JobOut, RemoteOut, RuleOut
+from code_syncer.server.schemas import JobIn, JobOut, ProbeErrorOut, RemoteOut, RuleOut
 from code_syncer.server.services import platform, policy
 from code_syncer.server.services import runs as run_service
 from code_syncer.server.team_scope import TeamContext
@@ -265,6 +267,31 @@ def build_snapshot(ctx: TeamContext, job: SyncJob) -> dict[str, Any]:
     }
 
 
+def _sync_content(snapshot: dict[str, Any]) -> dict[str, Any]:
+    """The part of a snapshot that decides which refs go where, without the ids and
+    settings (credentials, timeout, triggers) that leave the outcome of a sync alone."""
+    names = {r["id"]: r["name"] for r in snapshot["remotes"]}
+    return {
+        "mode": snapshot["mode"],
+        "mirror_namespaces": snapshot["mirror_namespaces"],
+        "remotes": sorted(
+            (r["name"], r["role"], r["git_server_id"], r["repo_path"], r["enabled"])
+            for r in snapshot["remotes"]
+        ),
+        "rules": [
+            (
+                r["source_pattern"],
+                r["target_pattern"],
+                r["excludes"],
+                r["non_ff"],
+                r["prune"],
+                r["target_remote_ids"] and sorted(names.get(i, i) for i in r["target_remote_ids"]),
+            )
+            for r in snapshot["rules"]
+        ],
+    }
+
+
 def version_conflict(current: int) -> ApiError:
     return ApiError(
         412,
@@ -322,6 +349,8 @@ def save_job(
         }
     )
     was_enabled = job.enabled
+    old_poll = None if creating else job.poll_interval
+    old_reconcile = None if creating else job.reconcile_interval
     job.name = data.name
     job.mode = data.mode
     job.mirror_namespaces = (
@@ -331,6 +360,7 @@ def save_job(
     job.timeout = data.timeout_seconds
     job.poll_interval = data.poll_interval_seconds
     job.reconcile_interval = data.reconcile_interval_seconds
+    _schedule(job, old_poll, old_reconcile)
     ctx.db.flush()
     _sync_children(ctx, job, data, paths)
 
@@ -338,6 +368,7 @@ def save_job(
     digest = content_hash(snapshot)
     current = ctx.db.get(JobConfigRevision, job.current_revision_id or "")
     created = current is None or current.content_hash != digest
+    resync = False
     if created:
         number = (
             ctx.db.scalar(
@@ -355,9 +386,33 @@ def save_job(
         ctx.db.add(revision)
         ctx.db.flush()
         job.current_revision_id = revision.id
+        resync = current is not None and _sync_content(current.snapshot) != _sync_content(snapshot)
 
     if was_enabled and not job.enabled:
         run_service.cancel_queued_runs(ctx.db, job, "job disabled")
+    if resync:
+        # What is synced where has changed and has not been applied to what the source
+        # holds (design §9.5). A polled job is probed again at once, with no fingerprint
+        # to match.
+        job.source_fingerprint = None
+        if job.poll_interval is not None:
+            job.next_probe_at = utcnow()
+    # No probe will pick up a job that is not polled: the save that leaves it enabled
+    # with a configuration never synced in full queues the run itself.
+    left_to_itself = creating or resync or not was_enabled or old_poll is not None
+    if (
+        left_to_itself
+        and job.enabled
+        and job.poll_interval is None
+        and job.source_fingerprint is None
+    ):
+        run_service.trigger(
+            ctx.db,
+            job,
+            "config",
+            actor_user_id=ctx.user.id,
+            detail="configuration changed" if resync else "configuration not synced yet",
+        )
     after = {
         "name": job.name,
         "enabled": job.enabled,
@@ -377,6 +432,37 @@ def save_job(
             after=after,
         )
     return job, created
+
+
+def forget_source_state(db: Session, credential_id: str) -> None:
+    """Make polling sync the jobs using a credential again (design §9.5).
+
+    What failed to authenticate was recorded as dealt with; with the credential mended
+    it no longer is, and the source need not change for the next probe to say so.
+    """
+    db.execute(
+        update(SyncJob)
+        .where(
+            SyncJob.id.in_(select(JobRemote.job_id).where(JobRemote.credential_id == credential_id))
+        )
+        .values(source_fingerprint=None)
+        .execution_options(synchronize_session=False)
+    )
+
+
+def _schedule(job: SyncJob, old_poll: int | None, old_reconcile: int | None) -> None:
+    """Turning polling or reconcile on, or changing its interval, restarts its
+    schedule; turning it off clears it (design §9.5)."""
+    now = utcnow()
+    if job.poll_interval is None:
+        job.next_probe_at = None
+        job.probe_error_code = job.probe_error_message = None
+    elif job.poll_interval != old_poll:
+        job.next_probe_at = now  # a new job has no fingerprint: its first probe syncs
+    if job.reconcile_interval is None:
+        job.next_reconcile_at = None
+    elif job.reconcile_interval != old_reconcile:
+        job.next_reconcile_at = now + timedelta(seconds=job.reconcile_interval)
 
 
 def delete_job(ctx: TeamContext, job: SyncJob, expected_version: int | None = None) -> None:
@@ -453,6 +539,14 @@ def _job_out(
         reconcile_interval_seconds=job.reconcile_interval,
         health=job.health,
         current_revision=revision,
+        next_probe_at=job.next_probe_at,
+        last_probe_at=job.last_probe_at,
+        probe_error=(
+            ProbeErrorOut(code=job.probe_error_code, message=job.probe_error_message or "")
+            if job.probe_error_code
+            else None
+        ),
+        next_reconcile_at=job.next_reconcile_at,
         remotes=[RemoteOut.model_validate(e) for e in remotes],
         rules=[
             RuleOut(

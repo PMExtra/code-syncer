@@ -357,6 +357,11 @@ class JobIn(BaseModel):
     rules: list[RuleIn] = []
 
 
+class ProbeErrorOut(BaseModel):
+    code: str
+    message: str
+
+
 class JobOut(BaseModel):
     id: str
     name: str
@@ -369,6 +374,11 @@ class JobOut(BaseModel):
     reconcile_interval_seconds: int | None
     health: str
     current_revision: int | None
+    # Polling and reconcile state (design §9.5).
+    next_probe_at: datetime | None
+    last_probe_at: datetime | None
+    probe_error: ProbeErrorOut | None
+    next_reconcile_at: datetime | None
     remotes: list[RemoteOut]
     rules: list[RuleOut]
     created_at: datetime

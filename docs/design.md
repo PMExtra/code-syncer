@@ -229,13 +229,13 @@ erDiagram
 | --- | --- | --- |
 | `Credential` | `team_id`, `git_server_id`, `name`, `kind`, `username`, `secret_ciphertext`, `key_version`, `status`, `last_checked_at`, `last_error` | `kind ∈ token / basic / ssh_key`；`status ∈ valid / invalid / unknown` |
 | （续）到期与轮转 | `expires_at?`, `expiry_reminder_enabled`, `reminder_days`, `rotation_enabled`, `rotation_threshold_days`, `rotation_period_days`, `rotation_state`, `last_rotated_at`, `next_rotation_at?` | 见第 11 节 |
-| `SyncJob` | `team_id`, `name`, `version`, `mode`, `mirror_namespaces[]`, `enabled`, `poll_interval`, `reconcile_interval`, `timeout`, `source_fingerprint`, `next_probe_at`, `health`, `retry_attempt`, `current_revision_id` | `mode ∈ mirror / mapping`；`health ∈ healthy / failing` |
+| `SyncJob` | `team_id`, `name`, `version`, `mode`, `mirror_namespaces[]`, `enabled`, `poll_interval`, `reconcile_interval`, `timeout`, `source_fingerprint`, `next_probe_at`, `probe_lease_*`, `last_probe_*`, `next_reconcile_at`, `health`, `retry_attempt`, `current_revision_id` | `mode ∈ mirror / mapping`；`health ∈ healthy / failing` |
 | `JobRemote` | `job_id`, `role`, `name`, `git_server_id`, `repo_path`, `credential_id`, `enabled` | `role ∈ source / target` |
 | `SyncRule` | `job_id`, `position`, `source_pattern`, `target_pattern`, `excludes[]`, `non_ff`, `prune`, `target_remote_ids[]` | 仅映射模式使用；`id` 在编辑中保持不变 |
 | `JobConfigRevision` | `job_id`, `number`, `content_hash`, `snapshot`, `created_by`, `created_at` | 不可变；见第 14.1 节 |
 | `Webhook` | `job_id`, `public_id`, `secret_hash`, `enabled` | `public_id` 为随机不可猜测值 |
 | `Run` | `job_id`, `team_id`, `config_revision_id`, `dry_run`, `status`, `scope`, `worker_id`, `lease_token`, `lease_expires_at`, `not_before`, `preferred_worker_id`, `started_at`, `finished_at`, `error_code`, `error_message`, `has_changes`, `log_path`, `log_size`, `log_truncated` | 见第 9 节 |
-| `RunTrigger` | `run_id`, `type`, `actor_user_id`, `refs[]`, `detail`, `created_at` | `type ∈ manual / poll / webhook / reconcile / retry` |
+| `RunTrigger` | `run_id`, `type`, `actor_user_id`, `refs[]`, `detail`, `created_at` | `type ∈ manual / poll / webhook / reconcile / retry / config` |
 | `RefResult` | `run_id`, `target_remote_id`, `rule_key`, `source_ref`, `source_sha`, `target_ref`, `old_sha`, `new_sha`, `action`, `status`, `reason_code`, `message`, `scanned_at` | 历史记录，每次运行每个 ref 一行，含 `noop`；见第 8.4、14.3 节 |
 | `RefState` | `job_id`, `target_remote_id`, `target_ref`, `rule_key`, `source_ref`, `source_sha`, `target_sha`, `action`, `status`, `reason_code`, `scanned_at`, `last_run_id`, `changed_at` | 每个目标 ref 的最新状态，`(target_remote_id, target_ref)` 唯一；`status` 比 Ref 结果多一个 `invalid`；见第 14.4 节 |
 | `NotifyChannel` | `team_id`, `kind`, `config_ciphertext`, `enabled` | `kind ∈ webhook / wecom / dingtalk / feishu / email` |
@@ -638,12 +638,13 @@ stateDiagram-v2
 
 ### 9.2 触发合并
 
-收到触发时（手动、Webhook、轮询发现变化、校准、重试）：
+收到触发时（手动、Webhook、轮询发现变化、校准、重试、配置变更）：
 
 1. 作业已停用：手动触发返回 `409`；其他触发只记录日志并忽略。
 2. 作业已有 `queued` 运行：合并到该运行。范围取并集，其中全量范围吸收任何
-   ref 范围；追加一条 `RunTrigger`。手动触发同时清除该运行的 `not_before`，
-   使等待退避的重试立即执行；其他触发保留原有的退避时间。
+   ref 范围；追加一条 `RunTrigger`。手动触发与配置变更触发（第 9.5 节，`config`）都有人在
+   等结果，同时清除该运行的 `not_before`，使等待退避的重试立即执行；其他触发
+   保留原有的退避时间。
 3. 否则新建 `queued` 运行。
 
 正在执行的运行不参与合并。合并前先锁定排队运行，
@@ -725,16 +726,52 @@ stateDiagram-v2
   7 天；`reconcile_interval` 默认 86400 秒，取值 1 小时到 90 天。两者设为空表示
   关闭。
 
-- 后台循环为 `next_probe_at` 到期的启用作业标记"待探测"。
-- 领取接口在返回运行之外，还返回一批探测项（同样按区域匹配并带短租约；
-  凭据处于轮转锁定中的作业跳过）。Worker 对源端执行 `ls-remote`，
-  并上报受规则关注的 ref 列表的指纹。
-- 指纹与 `SyncJob.source_fingerprint` 不同时，以 `poll` 触发创建运行。
-  每次运行开始时，都会用实际读取到的源端状态更新指纹；试运行不更新指纹：
-  试运行读到的变化并没有同步到目标端，更新指纹会让轮询误以为它已经处理过。
-- 探测失败只记录在作业上（并计入凭据状态），不产生运行。
+- 保存作业时，轮询从关闭变为开启或间隔改变，`next_probe_at` 设为当前时间；
+  关闭时清空。新作业因此很快被探测；它的指纹为空，首次探测即触发一次同步。
+- 保存作业改变了同步内容（模式、镜像命名空间、远程仓库的服务器、路径、角色与
+  启用状态、规则）时，新配置（例如新增的目标仓库、改动的规则）还没有应用到源端
+  现有的 ref 上，需要同步一次：清空指纹；轮询开启时把 `next_probe_at` 设为当前
+  时间，下一次探测即触发同步；轮询关闭而作业启用时，直接以 `config` 触发一次
+  全量运行。只改名称、凭据、超时或触发设置不属于这种情况。
+- 没有轮询的作业不能指望探测来补做这次同步，因此指纹为空（当前配置还没有被
+  完整同步过）而作业处于启用状态的保存都以 `config` 触发：新建作业、把停用的
+  作业重新启用（包括停用期间改过同步内容的作业）、关闭轮询时指纹仍为空。
+- 凭据的用户名或密钥被更新，或者检测把失效的凭据重新判为有效时，清空使用该凭据
+  的作业的指纹：此前因鉴权失败而没有同步到的内容，由下一次探测重新触发，不必
+  等到源端再有变化。没有轮询的作业不因此触发运行，由 Webhook、校准或手动触发
+  补上。
+- 领取接口在返回运行之外，还返回一批探测项（Worker 在请求中声明最多要几个，
+  旧版 Worker 不声明即为 0）。候选是 `next_probe_at` 已到、所在团队未删除、
+  当前没有排队或执行中运行、探测租约空闲的启用作业，按 `next_probe_at` 先后。
+  源端服务器的区域 MUST 由该 Worker 覆盖。领取时用一条条件更新把
+  `next_probe_at` 推后一个轮询间隔并发放 120 秒的探测租约，多个 Worker 不会
+  探测同一个作业。凭据处于轮转锁定中的作业跳过（轮转为 P1）。
+- 探测项带当前配置版本的源端仓库（含凭据明文）与生效规则。Worker 对源端执行
+  `ls-remote`，计算受规则关注的 ref 列表的指纹，上报到
+  `/worker/v1/probes/{job_id}/result`；租约无效或已过期返回 `409`。
+- 访问级别或流向策略不允许（第 5.3 节）时不下发探测项，记为探测错误
+  `POLICY_DENIED`，同样推后一个间隔。
+- 指纹与 `SyncJob.source_fingerprint` 不同时，以 `poll` 触发创建运行；探测本身
+  不更新指纹。全量运行结束时，用它实际读取到的源端状态更新指纹，前提是它已经
+  处理完读到的全部变化：运行成功，或者没有运行级错误且各项失败都不是瞬时错误（例如被拒绝的非快进
+  更新、无法归类的 `UNKNOWN_ERROR`，再跑一次多半结果相同）。以下运行不更新
+  指纹，否则轮询会误以为这些变化已经处理过：
+  - 试运行和只同步指定 ref 的运行：读到的变化没有全部同步到目标端；
+  - 以运行级错误中止的运行：它没有处理完读到的内容，Worker 也不上报指纹；
+  - 带有瞬时失败的运行（网络、超时、目标端被并发修改、LFS、租约过期，即第 8.8
+    节中可重试的错误码，`UNKNOWN_ERROR` 除外）：自动重试用尽后，由之后的探测
+    按轮询间隔继续触发同步。判定只看错误码，与配置的重试次数无关；
+  - 按旧配置版本执行的运行（执行期间作业被保存为新版本）。
+
+  瞬时失败被范围重试修复后，指纹仍是旧值，下一次探测会再触发一次全量运行；
+  这次运行没有变更要做，结束时记录指纹。为此多出的一次运行是有意接受的代价，
+  不为它在作业上另存"待确认的指纹"。
+- 探测失败只记录在作业上（最近一次探测时间、错误码与错误信息），不产生运行；
+  `AUTH_FAILED` 同时把源端凭据标记为失效。成功的探测清除作业上的探测错误。
 - 定期校准（`REQ-TRG-04`）按 `reconcile_interval` 直接以 `reconcile`
-  触发全量运行。
+  触发全量运行：后台循环挑选 `next_reconcile_at` 已到的启用作业，用条件更新把它
+  推后一个间隔后触发。保存作业时，校准从关闭变为开启或间隔改变，
+  `next_reconcile_at` 设为当前时间加一个间隔；关闭时清空。
 
 ## 10. Worker 协议
 

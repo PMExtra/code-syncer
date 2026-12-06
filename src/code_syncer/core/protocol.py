@@ -24,6 +24,8 @@ class HeartbeatRequest(BaseModel):
 
 class ClaimRequest(BaseModel):
     max_runs: int = Field(default=1, ge=0, le=64)
+    # Polling probes this worker takes besides runs; older workers send none (design §9.5).
+    max_probes: int = Field(default=0, ge=0, le=64)
 
 
 class CredentialSpec(BaseModel):
@@ -65,8 +67,32 @@ class RunSpec(BaseModel):
     timeout_seconds: int
 
 
+class ProbeSpec(BaseModel):
+    """List the source's refs and report their fingerprint (design §9.5)."""
+
+    job_id: str
+    revision: int
+    source: RemoteSpec
+    rules: list[RuleSpec]
+    lease_token: str
+    lease_seconds: int
+
+
 class ClaimResponse(BaseModel):
     runs: list[RunSpec] = []
+    probes: list[ProbeSpec] = []
+
+
+class ProbeReport(BaseModel):
+    lease_token: str
+    revision: int  # the ProbeSpec's revision: whose source credential was used
+    fingerprint: str | None = None  # None when the probe failed
+    error_code: ErrorCode | None = None
+    error_message: str = ""
+
+
+class ProbeResultResponse(BaseModel):
+    triggered: bool  # whether the probe queued (or merged into) a poll run
 
 
 class LeaseRequest(BaseModel):

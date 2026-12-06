@@ -234,7 +234,11 @@ class Credential(Base):
 
 class SyncJob(Base):
     __tablename__ = "sync_jobs"
-    __table_args__ = (live_unique("uq_sync_jobs_team_name", "team_id", "name"),)
+    __table_args__ = (
+        live_unique("uq_sync_jobs_team_name", "team_id", "name"),
+        Index("ix_sync_jobs_next_probe", "next_probe_at"),  # design §9.5
+        Index("ix_sync_jobs_next_reconcile", "next_reconcile_at"),
+    )
 
     id: Mapped[str] = _id()
     team_id: Mapped[str] = mapped_column(ForeignKey("teams.id"), index=True)
@@ -249,6 +253,13 @@ class SyncJob(Base):
     timeout: Mapped[int] = mapped_column(Integer, default=1800)
     source_fingerprint: Mapped[str | None] = mapped_column(String(64))
     next_probe_at: Mapped[datetime | None]
+    # The probe lease (design §9.5): one worker at a time probes a job.
+    probe_token_hash: Mapped[str | None] = mapped_column(String(64))
+    probe_expires_at: Mapped[datetime | None]
+    last_probe_at: Mapped[datetime | None]
+    probe_error_code: Mapped[str | None] = mapped_column(String(40))
+    probe_error_message: Mapped[str | None] = mapped_column(Text)
+    next_reconcile_at: Mapped[datetime | None]
     health: Mapped[str] = mapped_column(String(20), default="healthy")
     retry_attempt: Mapped[int] = mapped_column(Integer, default=0)
     current_revision_id: Mapped[str | None] = mapped_column(String(32))

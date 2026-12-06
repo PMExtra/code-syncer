@@ -12,7 +12,14 @@ from sqlalchemy.exc import DBAPIError, IntegrityError, OperationalError
 from sqlalchemy.orm import Session
 
 from code_syncer.core.errors import ErrorCode
-from code_syncer.core.outcome import RunStatus, decide_retry, has_changes, merge_scope, run_outcome
+from code_syncer.core.outcome import (
+    RunStatus,
+    decide_retry,
+    has_changes,
+    merge_scope,
+    run_outcome,
+    source_settled,
+)
 from code_syncer.core.plan import CHANGE_ACTIONS, ItemStatus, PlanItem
 from code_syncer.core.policy import Remote, Violation, check, effective_access
 from code_syncer.core.protocol import (
@@ -93,7 +100,7 @@ def trigger(
         merged = queued is not None
         if queued is not None:
             queued.scope = merge_scope(queued.scope, scope)
-            if trigger_type == "manual":
+            if trigger_type in ("manual", "config"):
                 queued.not_before = None  # a person is waiting: skip a retry's backoff
             run = queued
         else:
@@ -215,7 +222,7 @@ def claim(
     try:
         _walk_queue(db, worker, queue, capacity, specs, settings, vault, logs)
     except Exception as exc:
-        if not _database_trouble(exc):
+        if not database_trouble(exc):
             raise
         # The database, not a run: leave the runs queued. Runs claimed so far are
         # committed and must still reach the worker; with none, the worker sees an
@@ -227,7 +234,7 @@ def claim(
     return specs
 
 
-def _database_trouble(exc: BaseException) -> bool:
+def database_trouble(exc: BaseException) -> bool:
     """Lock timeouts, deadlocks and lost connections: the database's fault, not a run's."""
     return isinstance(exc, OperationalError) or (
         isinstance(exc, DBAPIError) and exc.connection_invalidated
@@ -264,14 +271,14 @@ def _walk_queue(
             if len(specs) >= capacity:
                 return
             chunk = candidates[start : start + chunk_size]
-            context = _ClaimContext.load(db, chunk)
+            context = ClaimContext.load(db, {c.job_id for c in chunk})
             for candidate in chunk:
                 if len(specs) >= capacity:
                     return
                 try:
                     spec = _claim_one(db, worker, candidate, context, settings, vault, logs)
                 except Exception as exc:
-                    if _database_trouble(exc):
+                    if database_trouble(exc):
                         raise  # see claim()
                     log.exception("cannot claim run %s; failing it", candidate.run_id)
                     db.rollback()
@@ -318,7 +325,7 @@ class _ServerRow:
 
 
 @dataclass
-class _ClaimContext:
+class ClaimContext:
     """What deciding and building the claims of one queue page needs, loaded in bulk.
 
     Plain values rather than ORM objects: a rollback after a failed candidate expires
@@ -332,8 +339,7 @@ class _ClaimContext:
     flows: dict[tuple[str, str], str]  # (source zone, target zone) -> policy
 
     @classmethod
-    def load(cls, db: Session, candidates: list[_Candidate]) -> _ClaimContext:
-        job_ids = {c.job_id for c in candidates}
+    def load(cls, db: Session, job_ids: set[str]) -> ClaimContext:
         jobs = {
             row.id: _JobRow(row.id, row.team_id, row.current_revision_id)
             for row in db.execute(
@@ -386,6 +392,14 @@ class _ClaimContext:
         db.commit()
         return cls(jobs, revisions, servers, overrides, flows)
 
+    def resolve(self, job_id: str) -> tuple[_JobRow, _RevisionRow, dict[str, _ServerRow]] | None:
+        """The job, its current revision and the servers of its enabled remotes."""
+        job = self.jobs.get(job_id)
+        revision = self.revisions.get(job.current_revision_id or "") if job else None
+        if job is None or revision is None:
+            return None
+        return job, revision, {i: self.servers[i] for i in _server_ids(revision.snapshot)}
+
     def violations(
         self, job: _JobRow, revision: _RevisionRow, servers: dict[str, _ServerRow]
     ) -> list[Violation]:
@@ -411,7 +425,7 @@ def _claim_one(
     db: Session,
     worker: Worker,
     candidate: _Candidate,
-    context: _ClaimContext,
+    context: ClaimContext,
     settings: Settings,
     vault: Vault,
     logs: RunLogStore,
@@ -427,23 +441,23 @@ def _claim_one(
     # A run the policy forbids ends whichever worker walks past it: it must not wait
     # for a worker of its zones, which may never come (design §5.3).
     denied = context.violations(*resolved)
-    if not denied and not _covers(worker, resolved[2]):
+    if not denied and not covers(worker, resolved[2]):
         return None
     # The context was read a moment ago; a job saved since must run its new revision
     # (REQ-EXE-01). One query per run about to be claimed or denied, none for the others.
     current = db.scalar(select(SyncJob.current_revision_id).where(SyncJob.id == candidate.job_id))
     if current != resolved[0].current_revision_id:
-        fresh = _ClaimContext.load(db, [candidate])
+        fresh = ClaimContext.load(db, {candidate.job_id})
         resolved = _resolve(fresh, candidate)
         if resolved is None:
             return None
         denied = fresh.violations(*resolved)
-        if not denied and not _covers(worker, resolved[2]):
+        if not denied and not covers(worker, resolved[2]):
             return None
     if denied:
         # The policy facts are as old as the chunk; denial is final, so confirm it on
         # fresh ones (a cost only on this path).
-        fresh = _ClaimContext.load(db, [candidate])
+        fresh = ClaimContext.load(db, {candidate.job_id})
         resolved = _resolve(fresh, candidate)
         if resolved is None:
             return None
@@ -451,7 +465,7 @@ def _claim_one(
         if denied:
             _deny(db, candidate.run_id, denied, settings)
             return None
-        if not _covers(worker, resolved[2]):
+        if not covers(worker, resolved[2]):
             return None
     job, revision, servers = resolved
     token = generate_token()
@@ -482,7 +496,7 @@ def _claim_one(
     try:
         spec = _build_spec(db, run, job, revision, servers, token, settings, vault)
     except Exception as exc:
-        if _database_trouble(exc):
+        if database_trouble(exc):
             raise  # the database, not this run: the rollback leaves it queued
         log.exception("cannot build run spec for %s", run.id)
         complete(db, run, [], ErrorCode.INTERNAL_ERROR, f"cannot build run spec: {exc}", settings)
@@ -493,16 +507,12 @@ def _claim_one(
 
 
 def _resolve(
-    context: _ClaimContext, candidate: _Candidate
+    context: ClaimContext, candidate: _Candidate
 ) -> tuple[_JobRow, _RevisionRow, dict[str, _ServerRow]] | None:
-    job = context.jobs.get(candidate.job_id)
-    revision = context.revisions.get(job.current_revision_id or "") if job else None
-    if job is None or revision is None:
-        return None
-    return job, revision, {i: context.servers[i] for i in _server_ids(revision.snapshot)}
+    return context.resolve(candidate.job_id)
 
 
-def _covers(worker: Worker, servers: dict[str, _ServerRow]) -> bool:
+def covers(worker: Worker, servers: dict[str, _ServerRow]) -> bool:
     """REQ-EXE-04: only workers covering every remote zone."""
     return worker.all_zones or {s.zone_id for s in servers.values()} <= set(worker.zones)
 
@@ -570,30 +580,11 @@ def _build_spec(
 ) -> RunSpec:
     from code_syncer.server.services.jobs import rules_from_snapshot
 
-    remotes = []
-    for remote in revision.snapshot["remotes"]:
-        if not remote["enabled"]:
-            continue
-        server = servers[remote["git_server_id"]]
-        cred = db.get(Credential, remote["credential_id"])
-        if cred is None or cred.deleted_at is not None or cred.team_id != job.team_id:
-            raise ValueError(f"credential of remote {remote['name']} is unavailable")
-        if not server.http_url:
-            raise ValueError(f"git server {server.name} has no HTTPS URL")
-        secret = vault.decrypt(cred.secret_ciphertext, cred.key_version, f"credential:{cred.id}")
-        remotes.append(
-            RemoteSpec(
-                id=remote["id"],
-                role=remote["role"],
-                name=remote["name"],
-                url=f"{server.http_url.rstrip('/')}/{remote['repo_path']}",
-                provider=server.provider,
-                ca_bundle=server.ca_bundle,
-                credential=CredentialSpec(
-                    kind=cred.kind, username=cred.username or DEFAULT_TOKEN_USERNAME, secret=secret
-                ),
-            )
-        )
+    remotes = [
+        remote_spec(db, remote, servers[remote["git_server_id"]], job.team_id, vault)
+        for remote in revision.snapshot["remotes"]
+        if remote["enabled"]
+    ]
     return RunSpec(
         run_id=run.id,
         job_id=job.id,
@@ -605,6 +596,29 @@ def _build_spec(
         lease_token=token,
         lease_seconds=settings.lease_seconds,
         timeout_seconds=int(revision.snapshot["timeout_seconds"]),
+    )
+
+
+def remote_spec(
+    db: Session, remote: dict[str, Any], server: _ServerRow, team_id: str, vault: Vault
+) -> RemoteSpec:
+    """One remote of a revision snapshot as a worker receives it, secret included."""
+    cred = db.get(Credential, remote["credential_id"])
+    if cred is None or cred.deleted_at is not None or cred.team_id != team_id:
+        raise ValueError(f"credential of remote {remote['name']} is unavailable")
+    if not server.http_url:
+        raise ValueError(f"git server {server.name} has no HTTPS URL")
+    secret = vault.decrypt(cred.secret_ciphertext, cred.key_version, f"credential:{cred.id}")
+    return RemoteSpec(
+        id=remote["id"],
+        role=remote["role"],
+        name=remote["name"],
+        url=f"{server.http_url.rstrip('/')}/{remote['repo_path']}",
+        provider=server.provider,
+        ca_bundle=server.ca_bundle,
+        credential=CredentialSpec(
+            kind=cred.kind, username=cred.username or DEFAULT_TOKEN_USERNAME, secret=secret
+        ),
     )
 
 
@@ -672,10 +686,6 @@ def report_result(
             item.fail(ErrorCode.INTERNAL_ERROR, "worker reported an unfinished item")
         items.append(item)
     error = ErrorCode.CANCELED if report.canceled else report.error_code
-    job = db.get(SyncJob, run.job_id)
-    # A dry run synced nothing: recording what it saw would make polling skip it.
-    if job is not None and report.source_fingerprint and not run.dry_run:
-        job.source_fingerprint = report.source_fingerprint
     complete(
         db,
         run,
@@ -686,7 +696,22 @@ def report_result(
         error_remote_id=report.error_remote_id,
         scanned_at=report.scanned_at,
     )
-    return RunStatus(run.status)
+    status = RunStatus(run.status)
+    job = db.get(SyncJob, run.job_id)
+    # Recording what a run saw makes polling skip it, so only a run that dealt with all
+    # of it may (design §9.5). A dry run synced nothing, a scoped run only some refs; a
+    # run of an earlier revision did not apply the current configuration; and transient
+    # failures must stay visible to polling once retries run out.
+    if (
+        job is not None
+        and report.source_fingerprint
+        and not run.dry_run
+        and run.scope is None
+        and run.config_revision_id == job.current_revision_id
+        and source_settled(status, error, items)
+    ):
+        job.source_fingerprint = report.source_fingerprint
+    return status
 
 
 # ---- completion -----------------------------------------------------------
