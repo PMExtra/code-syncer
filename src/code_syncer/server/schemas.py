@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
 
 from code_syncer.core.rules import NonFastForward
 
@@ -129,6 +129,19 @@ class AdminRunOut(BaseModel):
     created_at: datetime
     started_at: datetime | None
     finished_at: datetime | None
+
+
+class AuditLogOut(BaseModel):
+    id: str
+    team_id: str | None
+    actor_user_id: str | None
+    actor: str | None  # username, also for deleted users
+    action: str
+    object_type: str
+    object_id: str | None
+    before: dict[str, Any] | None
+    after: dict[str, Any] | None
+    created_at: datetime
 
 
 class ZoneIn(BaseModel):
@@ -259,14 +272,14 @@ class CredentialIn(BaseModel):
     kind: Literal["token", "basic", "ssh_key"] = "token"
     username: str = ""
     secret: str = Field(min_length=1, max_length=20000)
-    expires_at: datetime | None = None
+    expires_at: AwareDatetime | None = None
 
 
 class CredentialUpdate(BaseModel):
     name: str | None = Field(default=None, min_length=1, max_length=100)
     username: str | None = None
     secret: str | None = Field(default=None, min_length=1, max_length=20000)
-    expires_at: datetime | None = None
+    expires_at: AwareDatetime | None = None
 
 
 class CredentialOut(OrmModel):

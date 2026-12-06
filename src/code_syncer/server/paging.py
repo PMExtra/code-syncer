@@ -16,9 +16,12 @@ def encode_cursor(stamp: datetime, row_id: str) -> str:
 def decode_cursor(cursor: str) -> tuple[datetime, str]:
     try:
         stamp, row_id = base64.urlsafe_b64decode(cursor.encode()).decode().split("|", 1)
-        return datetime.fromisoformat(stamp), row_id
+        parsed = datetime.fromisoformat(stamp)
     except ValueError as exc:
         raise unprocessable("invalid cursor") from exc
+    if parsed.tzinfo is None:  # the database layer refuses naive times (UTCDateTime)
+        raise unprocessable("invalid cursor")
+    return parsed, row_id
 
 
 def encode_keys(*values: str) -> str:

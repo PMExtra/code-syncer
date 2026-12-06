@@ -7,6 +7,7 @@ from typing import Annotated
 
 from fastapi import APIRouter, Query, Request, Response
 from fastapi.responses import PlainTextResponse
+from pydantic import AwareDatetime
 from sqlalchemy import and_, or_, select, tuple_
 from sqlalchemy.exc import IntegrityError
 
@@ -18,6 +19,7 @@ from code_syncer.server import audit
 from code_syncer.server.deps import Ctx, LogsDep, VaultDep
 from code_syncer.server.errors import ApiError, conflict, not_found, unprocessable
 from code_syncer.server.models import (
+    AuditLog,
     Credential,
     GitServer,
     JobConfigRevision,
@@ -32,6 +34,7 @@ from code_syncer.server.models import (
 )
 from code_syncer.server.paging import decode_cursor, decode_keys, encode_cursor, encode_keys
 from code_syncer.server.schemas import (
+    AuditLogOut,
     BatchSyncIn,
     BatchSyncOut,
     ChangeOut,
@@ -55,10 +58,11 @@ from code_syncer.server.schemas import (
     TeamGitServerOut,
     TriggerOut,
 )
+from code_syncer.server.services import audit_query, platform, policy
 from code_syncer.server.services import jobs as job_service
 from code_syncer.server.services import members as member_service
-from code_syncer.server.services import platform, policy
 from code_syncer.server.services import runs as run_service
+from code_syncer.server.services.audit_query import AuditFilter
 from code_syncer.server.team_scope import Role, TeamContext
 
 router = APIRouter(prefix="/api/v1/teams/{team}", tags=["team"])
@@ -594,3 +598,23 @@ def list_changes(
             for r, run in rows[:limit]
         ],
     )
+
+
+# ---- operation audit (REQ-AUD-04, design §14.5) ----------------------------------
+
+
+@router.get("/audit-logs")
+def list_audit_logs(
+    ctx: Ctx,
+    action: str | None = None,
+    object_type: str | None = None,
+    object_id: str | None = None,
+    actor_user_id: str | None = None,
+    since: AwareDatetime | None = None,
+    until: AwareDatetime | None = None,
+    limit: Limit = 100,
+    cursor: str | None = None,
+) -> Page[AuditLogOut]:
+    ctx.require(Role.OPERATOR)
+    filters = AuditFilter(action, object_type, object_id, actor_user_id, since, until)
+    return audit_query.query(ctx.db, AuditLog.team_id == ctx.team_id, filters, limit, cursor)

@@ -267,6 +267,10 @@ MATRIX: dict[tuple[str, str], tuple[Role, Build]] = {
         Role.OPERATOR,
         lambda w, t: Call("POST", w.path(PREFIX + "/runs/{r}/cancel", t, r=w.run_id)),
     ),
+    ("GET", "/audit-logs"): (
+        Role.OPERATOR,
+        lambda w, t: Call("GET", w.path(PREFIX + "/audit-logs", t)),
+    ),
     ("GET", "/changes"): (
         Role.VIEWER,
         lambda w, t: Call("GET", w.path(PREFIX + "/changes", t)),

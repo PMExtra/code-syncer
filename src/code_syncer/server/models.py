@@ -414,9 +414,15 @@ class RefState(Base):
 
 class AuditLog(Base):
     __tablename__ = "audit_logs"
+    __table_args__ = (
+        # Newest first, per team and across all (design §14.5).
+        Index("ix_audit_logs_team_created", "team_id", "created_at", "id"),
+        Index("ix_audit_logs_created", "created_at", "id"),
+        Index("ix_audit_logs_object", "object_id"),
+    )
 
     id: Mapped[str] = _id()
-    team_id: Mapped[str | None] = mapped_column(ForeignKey("teams.id"), index=True)
+    team_id: Mapped[str | None] = mapped_column(ForeignKey("teams.id"))
     actor_user_id: Mapped[str | None] = mapped_column(ForeignKey("users.id"))
     action: Mapped[str] = mapped_column(String(60))
     object_type: Mapped[str] = mapped_column(String(40))

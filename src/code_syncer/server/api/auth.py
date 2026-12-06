@@ -123,6 +123,17 @@ def login(
         or not verify_password(user.password_hash, body.password)
     ):
         _record_failure(key)
+        if user is not None:
+            # Only existing accounts: random usernames must not flood the audit (D4).
+            reason = "disabled" if user.status != "active" else "bad_password"
+            audit.record(
+                db,
+                "user.login_failed",
+                "user",
+                user.id,
+                after={"reason": reason},
+            )
+            db.commit()
         raise ApiError(401, "INVALID_CREDENTIALS", "invalid username or password")
     raw = generate_token()
     csrf = generate_token()

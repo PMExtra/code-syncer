@@ -31,7 +31,7 @@ def _actions(p: Platform, object_id: str) -> list[str]:
         return list(
             db.scalars(
                 select(AuditLog.action)
-                .where(AuditLog.object_id == object_id, AuditLog.action != "user.login")
+                .where(AuditLog.object_id == object_id, AuditLog.action.not_like("user.login%"))
                 .order_by(AuditLog.created_at, AuditLog.id)
             )
         )

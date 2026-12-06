@@ -5,7 +5,8 @@ from __future__ import annotations
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Query
-from sqlalchemy import and_, or_, select
+from pydantic import AwareDatetime
+from sqlalchemy import and_, or_, select, true
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -14,6 +15,7 @@ from code_syncer.server import audit
 from code_syncer.server.deps import AdminAuth, Db
 from code_syncer.server.errors import ApiError, not_found, unprocessable
 from code_syncer.server.models import (
+    AuditLog,
     GitServer,
     GitServerTeamAccess,
     Run,
@@ -27,6 +29,7 @@ from code_syncer.server.models import (
 from code_syncer.server.paging import decode_cursor, encode_cursor
 from code_syncer.server.schemas import (
     AdminRunOut,
+    AuditLogOut,
     FlowPolicyIn,
     FlowPolicyOut,
     GitServerIn,
@@ -60,8 +63,9 @@ from code_syncer.server.security import (
     hash_password,
     token_digest,
 )
+from code_syncer.server.services import audit_query, platform
 from code_syncer.server.services import members as member_service
-from code_syncer.server.services import platform
+from code_syncer.server.services.audit_query import AuditFilter
 
 router = APIRouter(prefix="/api/v1/admin", tags=["admin"])
 
@@ -667,3 +671,32 @@ def rotate_worker_token(worker_id: str, auth: AdminAuth, db: Db) -> WorkerTokenO
 def delete_worker(worker_id: str, auth: AdminAuth, db: Db) -> None:
     platform.delete_worker(db, _live(db, Worker, worker_id, "worker"), actor_user_id=auth.user.id)
     db.commit()
+
+
+@router.get("/audit-logs")
+def list_audit_logs(
+    auth: AdminAuth,
+    db: Db,
+    team_id: str | None = None,
+    platform_only: bool = False,
+    action: str | None = None,
+    object_type: str | None = None,
+    object_id: str | None = None,
+    actor_user_id: str | None = None,
+    since: AwareDatetime | None = None,
+    until: AwareDatetime | None = None,
+    limit: Annotated[int, Query(ge=1, le=500)] = 100,
+    cursor: str | None = None,
+) -> Page[AuditLogOut]:
+    """Every audit record (REQ-AUD-04); ``platform_only`` keeps those of no team."""
+    if team_id and platform_only:
+        raise unprocessable("team_id and platform_only exclude each other")
+    scope = (
+        AuditLog.team_id.is_(None)
+        if platform_only
+        else AuditLog.team_id == team_id
+        if team_id
+        else true()
+    )
+    filters = AuditFilter(action, object_type, object_id, actor_user_id, since, until)
+    return audit_query.query(db, scope, filters, limit, cursor)
