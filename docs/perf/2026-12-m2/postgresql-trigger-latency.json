@@ -1,0 +1,17 @@
+{
+  "database": "postgresql",
+  "trigger_to_start": {
+    "n": 10,
+    "mean_ms": 1784.52,
+    "p95_ms": 1799.58,
+    "max_ms": 2032.25
+  },
+  "small_run_duration": {
+    "n": 10,
+    "mean_ms": 227.92,
+    "p95_ms": 213.41,
+    "max_ms": 426.33
+  },
+  "peak_rss_mb": 279.3,
+  "database_bytes": 9167375
+}

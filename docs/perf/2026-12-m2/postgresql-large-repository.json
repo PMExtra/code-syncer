@@ -1,0 +1,145 @@
+{
+  "database": "postgresql",
+  "refs": 5000,
+  "generate_source": {
+    "wall_s": 0.35,
+    "cpu_s": 0.004,
+    "child_cpu_s": 0.34
+  },
+  "push_batch": 500,
+  "first_sync": {
+    "wall_s": 74.602,
+    "cpu_s": 1.214,
+    "child_cpu_s": 73.218,
+    "git": {
+      "push": {
+        "n": 20,
+        "s": 66.33
+      },
+      "fetch": {
+        "n": 1,
+        "s": 6.984
+      },
+      "ls-remote": {
+        "n": 3,
+        "s": 0.294
+      },
+      "for-each-ref": {
+        "n": 2,
+        "s": 0.023
+      },
+      "init": {
+        "n": 1,
+        "s": 0.002
+      }
+    },
+    "server_report_s": 0.669,
+    "ref_results_written": 10000,
+    "database_bytes_after": 20513295,
+    "results_first_page_s": 0.021
+  },
+  "no_change": {
+    "wall_s": 1.363,
+    "cpu_s": 0.827,
+    "child_cpu_s": 0.346,
+    "git": {
+      "ls-remote": {
+        "n": 3,
+        "s": 0.332
+      },
+      "for-each-ref": {
+        "n": 2,
+        "s": 0.042
+      },
+      "rev-parse": {
+        "n": 1,
+        "s": 0.001
+      }
+    },
+    "server_report_s": 0.742,
+    "ref_results_written": 10000,
+    "database_bytes_after": 31425039,
+    "results_first_page_s": 0.018
+  },
+  "ten_changed": {
+    "wall_s": 2.265,
+    "cpu_s": 0.888,
+    "child_cpu_s": 1.181,
+    "git": {
+      "push": {
+        "n": 2,
+        "s": 0.646
+      },
+      "ls-remote": {
+        "n": 3,
+        "s": 0.341
+      },
+      "fetch": {
+        "n": 1,
+        "s": 0.2
+      },
+      "for-each-ref": {
+        "n": 2,
+        "s": 0.044
+      },
+      "merge-base": {
+        "n": 10,
+        "s": 0.008
+      },
+      "cat-file": {
+        "n": 1,
+        "s": 0.001
+      },
+      "rev-parse": {
+        "n": 1,
+        "s": 0.001
+      }
+    },
+    "server_report_s": 0.763,
+    "ref_results_written": 10000,
+    "database_bytes_after": 41697807,
+    "results_first_page_s": 0.017
+  },
+  "all_changed": {
+    "wall_s": 104.842,
+    "cpu_s": 2.463,
+    "child_cpu_s": 102.437,
+    "git": {
+      "push": {
+        "n": 20,
+        "s": 91.568
+      },
+      "fetch": {
+        "n": 1,
+        "s": 7.549
+      },
+      "merge-base": {
+        "n": 5000,
+        "s": 4.249
+      },
+      "ls-remote": {
+        "n": 3,
+        "s": 0.331
+      },
+      "for-each-ref": {
+        "n": 2,
+        "s": 0.045
+      },
+      "cat-file": {
+        "n": 1,
+        "s": 0.029
+      },
+      "rev-parse": {
+        "n": 1,
+        "s": 0.001
+      }
+    },
+    "server_report_s": 0.733,
+    "ref_results_written": 10000,
+    "database_bytes_after": 48051891,
+    "results_first_page_s": 0.014
+  },
+  "ref_states": 10000,
+  "peak_rss_mb": 238.8,
+  "database_bytes": 48051891
+}

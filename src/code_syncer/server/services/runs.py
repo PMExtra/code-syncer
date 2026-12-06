@@ -580,11 +580,13 @@ def _build_spec(
 ) -> RunSpec:
     from code_syncer.server.services.jobs import rules_from_snapshot
 
+    versions: dict[str, int] = {}
     remotes = [
-        remote_spec(db, remote, servers[remote["git_server_id"]], job.team_id, vault)
+        remote_spec(db, remote, servers[remote["git_server_id"]], job.team_id, vault, versions)
         for remote in revision.snapshot["remotes"]
         if remote["enabled"]
     ]
+    run.credential_versions = versions
     return RunSpec(
         run_id=run.id,
         job_id=job.id,
@@ -600,12 +602,21 @@ def _build_spec(
 
 
 def remote_spec(
-    db: Session, remote: dict[str, Any], server: _ServerRow, team_id: str, vault: Vault
+    db: Session,
+    remote: dict[str, Any],
+    server: _ServerRow,
+    team_id: str,
+    vault: Vault,
+    versions: dict[str, int],
 ) -> RemoteSpec:
-    """One remote of a revision snapshot as a worker receives it, secret included."""
+    """One remote of a revision snapshot as a worker receives it, secret included.
+
+    The version of the credential handed out goes into ``versions`` (design §8.8).
+    """
     cred = db.get(Credential, remote["credential_id"])
     if cred is None or cred.deleted_at is not None or cred.team_id != team_id:
         raise ValueError(f"credential of remote {remote['name']} is unavailable")
+    versions[cred.id] = cred.secret_version
     if not server.http_url:
         raise ValueError(f"git server {server.name} has no HTTPS URL")
     secret = vault.decrypt(cred.secret_ciphertext, cred.key_version, f"credential:{cred.id}")
@@ -906,13 +917,25 @@ def _mark_invalid_credentials(
     revision = db.get(JobConfigRevision, run.config_revision_id)
     if revision is None:
         return
+    handed_out = run.credential_versions or {}
     for remote in revision.snapshot["remotes"]:
         if remote["id"] in remote_ids:
             cred = db.get(Credential, remote["credential_id"])
+            if cred is not None and changed_since(cred, handed_out.get(cred.id)):
+                continue  # failed with a secret that has since been replaced
             if cred is not None:
                 cred.status = "invalid"
                 cred.last_checked_at = utcnow()
                 cred.last_error = message or "authentication failed"
+
+
+def changed_since(cred: Credential, version: int | None) -> bool:
+    """Whether the credential's secret changed after ``version`` was handed out.
+
+    Runs and probes handed out before versions were recorded have none: as before,
+    their AUTH_FAILED counts.
+    """
+    return version is not None and cred.secret_version != version
 
 
 def reap_expired_leases(db: Session, settings: Settings) -> int:

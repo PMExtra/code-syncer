@@ -16,6 +16,8 @@ from sqlalchemy import create_engine, text
 from sqlalchemy.engine import make_url
 
 TEST_DATABASE_URL = os.environ.get("TEST_DATABASE_URL", "")
+# Performance tests run only when asked for (design §16): CODE_SYNCER_PERF=1.
+collect_ignore_glob = [] if os.environ.get("CODE_SYNCER_PERF") else ["perf/*"]
 
 
 @pytest.fixture

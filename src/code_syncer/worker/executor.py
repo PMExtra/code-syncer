@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import os
 import shutil
 from collections.abc import Iterable
 from datetime import UTC, datetime
@@ -32,7 +33,10 @@ from code_syncer.worker.git import Canceled, GitError, GitSession, is_plain_http
 log = logging.getLogger(__name__)
 
 SOURCE_NS = "refs/code-syncer/source/"
-PUSH_BATCH = 100
+PUSH_BATCH = 500  # refs per push: fewer pushes vs. argv size and blast radius (design §16)
+# Characters of a push command line. git push takes refs only on its command line, and
+# Windows caps a whole command line at 32767 characters (design §16).
+PUSH_COMMAND_BUDGET = 30_000 if os.name == "nt" else 256_000
 FETCH_ATTEMPTS = 3
 
 
@@ -61,6 +65,38 @@ def parse_ls_remote(output: str) -> dict[str, str]:
         if ref.startswith("refs/") and not ref.endswith("^{}"):
             refs[ref] = sha
     return refs
+
+
+def _lease_arg(item: PlanItem) -> str:
+    return f"--force-with-lease={item.target_ref}:{item.old_sha or ''}"
+
+
+def _refspec_arg(item: PlanItem) -> str:
+    if item.action is Action.DELETE:
+        return f":{item.target_ref}"
+    return f"{item.new_sha}:{item.target_ref}"
+
+
+def push_batches(items: list[PlanItem], max_refs: int, max_chars: int) -> list[list[PlanItem]]:
+    """Split pushes by ref count and by the length of their ref arguments.
+
+    A ref whose arguments alone exceed ``max_chars`` still gets a batch of its own:
+    git then reports the failure for that ref only.
+    """
+    batches: list[list[PlanItem]] = []
+    current: list[PlanItem] = []
+    size = 0
+    for item in items:
+        # Each argument may be quoted and is separated by a space on Windows.
+        cost = len(_lease_arg(item)) + len(_refspec_arg(item)) + 6
+        if current and (len(current) >= max_refs or size + cost > max_chars):
+            batches.append(current)
+            current, size = [], 0
+        current.append(item)
+        size += cost
+    if current:
+        batches.append(current)
+    return batches
 
 
 def parse_porcelain(output: str) -> dict[str, tuple[str, str]]:
@@ -159,47 +195,67 @@ class RunExecutor:
         return cached
 
     def _fetch(self, refs: list[str], source_refs: dict[str, str]) -> dict[str, str]:
+        cached = self._cached_source_refs()
         # Drop cached refs the source no longer has: besides growing forever, a leftover
         # ``release`` blocks fetching ``release/1.0`` (directory/file conflict) and back.
-        stale = [r for r in self._cached_source_refs() if r not in source_refs]
+        stale = [r for r in cached if r not in source_refs]
         if stale:
             self.git.run(
                 ["update-ref", "--stdin"],
                 cwd=self.repo,
                 stdin="".join(f"delete {SOURCE_NS}{r}\n" for r in stale),
             )
-        refspecs = "".join(f"+{r}:{SOURCE_NS}{r}\n" for r in refs)
-        self.git.run(
-            ["fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "--stdin", self.source.url],
-            cwd=self.repo,
-            remote=self.source,
-            stdin=refspecs,
-        )
+        # A cached ref already at the listed sha has its objects here: fetching it again
+        # only costs a negotiation that grows with the number of refs (design §8.3).
+        wanted = [r for r in refs if cached.get(r) != source_refs.get(r)]
+        if wanted:
+            self.git.run(
+                [
+                    "fetch",
+                    "--quiet",
+                    "--no-tags",
+                    "--no-write-fetch-head",
+                    "--stdin",
+                    self.source.url,
+                ],
+                cwd=self.repo,
+                remote=self.source,
+                stdin="".join(f"+{r}:{SOURCE_NS}{r}\n" for r in wanted),
+            )
         return self._cached_source_refs()
 
-    def _is_fast_forward(self, old: str, new: str) -> bool:
-        present = self.git.run(
-            ["cat-file", "-e", f"{old}^{{commit}}"], cwd=self.repo, check=False, quiet=True
-        )
-        if present.returncode != 0:
-            return False  # old tip unknown to the source history: cannot be an ancestor
-        res = self.git.run(["merge-base", "--is-ancestor", old, new], cwd=self.repo, check=False)
-        if res.returncode in (0, 1):
-            return res.returncode == 0
-        raise self.git.error(res.stderr, limit=2000)
+    def _fast_forwards(self, pairs: set[tuple[str, str]]) -> dict[tuple[str, str], bool]:
+        """Whether each ``(old, new)`` is a fast-forward; each pair is decided once, however
+        many targets share it, and presence is checked in one process (design §8.3)."""
+        olds = sorted({old for old, _ in pairs})
+        listing = self.git.run(
+            ["cat-file", "--batch-check=%(objecttype)"],
+            cwd=self.repo,
+            stdin="".join(f"{old}^{{commit}}\n" for old in olds),
+        ).stdout.split("\n")
+        # One line per input, in order: "commit", or "<input> missing" when the object is
+        # absent or does not peel to a commit.
+        present = {old for old, line in zip(olds, listing, strict=False) if line == "commit"}
+        verdicts = {}
+        for old, new in sorted(pairs):
+            if old not in present:
+                verdicts[old, new] = False  # unknown to the source history: not an ancestor
+                continue
+            res = self.git.run(
+                ["merge-base", "--is-ancestor", old, new], cwd=self.repo, check=False
+            )
+            if res.returncode not in (0, 1):
+                raise self.git.error(res.stderr, limit=2000)
+            verdicts[old, new] = res.returncode == 0
+        return verdicts
 
     def _push(self, remote: RemoteSpec, items: list[PlanItem]) -> None:
-        for start in range(0, len(items), PUSH_BATCH):
-            batch = items[start : start + PUSH_BATCH]
-            args = ["push", "--porcelain", "--no-verify", remote.url]
-            for i in batch:
-                args.append(f"--force-with-lease={i.target_ref}:{i.old_sha or ''}")
-            for i in batch:
-                args.append(
-                    f":{i.target_ref}"
-                    if i.action is Action.DELETE
-                    else f"{i.new_sha}:{i.target_ref}"
-                )
+        base = ["push", "--porcelain", "--no-verify", remote.url]
+        fixed = sum(len(a) + 3 for a in self.git.command(base, remote))
+        for batch in push_batches(items, PUSH_BATCH, max(PUSH_COMMAND_BUDGET - fixed, 1)):
+            args = list(base)
+            args += [_lease_arg(i) for i in batch]
+            args += [_refspec_arg(i) for i in batch]
             res = self.git.run(args, cwd=self.repo, remote=remote, check=False)
             outcome = parse_porcelain(res.stdout)
             fallback: GitError | None = None
@@ -301,10 +357,17 @@ class RunExecutor:
             if self.spec.dry_run:
                 return self._report(fp=fp)
 
-            for item in self.items:
-                if item.action is Action.UPDATE and item.status is ItemStatus.PENDING:
-                    ff = self._is_fast_forward(item.old_sha or "", item.new_sha or "")
-                    apply_fast_forward(item, ff)
+            updates = [
+                i
+                for i in self.items
+                if i.action is Action.UPDATE and i.status is ItemStatus.PENDING
+            ]
+            if updates:
+                verdicts = self._fast_forwards(
+                    {(i.old_sha or "", i.new_sha or "") for i in updates}
+                )
+                for item in updates:
+                    apply_fast_forward(item, verdicts[item.old_sha or "", item.new_sha or ""])
             for remote in self.targets:
                 pending = [
                     i for i in self.items if i.target_remote_id == remote.id and i.needs_push

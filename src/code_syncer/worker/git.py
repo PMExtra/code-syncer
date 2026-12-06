@@ -157,6 +157,10 @@ class GitSession:
             args += ["-c", opt]
         return args
 
+    def command(self, args: Sequence[str], remote: RemoteSpec | None = None) -> list[str]:
+        """The full command line ``run`` starts."""
+        return ["git", *self._config(remote), *args]
+
     def run(
         self,
         args: Sequence[str],
@@ -170,7 +174,7 @@ class GitSession:
         """Run git. ``quiet`` keeps stderr of expected-to-fail probes out of the run log."""
         self.control.check()
         self.log("$ git " + " ".join(args))
-        cmd = ["git", *self._config(remote), *args]
+        cmd = self.command(args, remote)
         # Input goes through an unlinked temp file, not a pipe: communicate() cannot keep
         # feeding a pipe across the timeout retries used for cancellation polling.
         with tempfile.TemporaryFile() as stdin_file:

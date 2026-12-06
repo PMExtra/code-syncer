@@ -1,0 +1,56 @@
+{
+  "database": "postgresql",
+  "jobs": 1000,
+  "create_jobs": {
+    "wall_s": 20.368,
+    "cpu_s": 13.858,
+    "child_cpu_s": 0.0,
+    "per_job_ms": 20.37
+  },
+  "server_probe_cycle": {
+    "wall_s": 9.406,
+    "cpu_s": 7.444,
+    "child_cpu_s": 0.0,
+    "claim_64": {
+      "n": 16,
+      "mean_ms": 127.99,
+      "p95_ms": 141.22,
+      "max_ms": 141.86
+    },
+    "report": {
+      "n": 1000,
+      "mean_ms": 7.35,
+      "p95_ms": 9.04,
+      "max_ms": 15.19
+    },
+    "probes_per_s": 106.3
+  },
+  "idle_claim": {
+    "n": 50,
+    "mean_ms": 9.03,
+    "p95_ms": 11.18,
+    "max_ms": 15.03
+  },
+  "end_to_end_probes": {
+    "wall_s": 33.623,
+    "cpu_s": 16.703,
+    "child_cpu_s": 76.597,
+    "probes": 1000,
+    "probes_per_s": 29.7
+  },
+  "schedule_reconciles": {
+    "wall_s": 3.886,
+    "cpu_s": 2.267,
+    "child_cpu_s": 0.0,
+    "queued": 1000
+  },
+  "claim_with_backlog": {
+    "n": 10,
+    "mean_ms": 16.9,
+    "p95_ms": 18.06,
+    "max_ms": 20.54
+  },
+  "runs_first_page_s": 0.01,
+  "peak_rss_mb": 279.3,
+  "database_bytes": 14939827
+}

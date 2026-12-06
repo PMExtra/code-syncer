@@ -215,6 +215,8 @@ class Credential(Base):
     username: Mapped[str] = mapped_column(String(200), default="")
     secret_ciphertext: Mapped[bytes] = mapped_column(LargeBinary)
     key_version: Mapped[int] = mapped_column(Integer)
+    # Bumped whenever the secret or username changes (design §8.8).
+    secret_version: Mapped[int] = mapped_column(Integer, default=1, server_default="1")
     status: Mapped[str] = mapped_column(String(20), default="unknown")
     last_checked_at: Mapped[datetime | None]
     last_error: Mapped[str | None] = mapped_column(Text)
@@ -256,6 +258,7 @@ class SyncJob(Base):
     # The probe lease (design §9.5): one worker at a time probes a job.
     probe_token_hash: Mapped[str | None] = mapped_column(String(64))
     probe_expires_at: Mapped[datetime | None]
+    probe_credential_version: Mapped[int | None]  # of the source credential handed out
     last_probe_at: Mapped[datetime | None]
     probe_error_code: Mapped[str | None] = mapped_column(String(40))
     probe_error_message: Mapped[str | None] = mapped_column(Text)
@@ -349,6 +352,8 @@ class Run(Base):
     lease_expires_at: Mapped[datetime | None]
     cancel_requested: Mapped[bool] = mapped_column(Boolean, default=False)
     not_before: Mapped[datetime | None]
+    # credential id -> secret_version handed out with this run (design §8.8).
+    credential_versions: Mapped[dict[str, Any] | None] = mapped_column(JSON)
     preferred_worker_id: Mapped[str | None] = mapped_column(String(32))
     created_at: Mapped[datetime] = _created()
     started_at: Mapped[datetime | None]

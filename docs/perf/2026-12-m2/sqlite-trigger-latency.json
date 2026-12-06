@@ -1,0 +1,17 @@
+{
+  "database": "sqlite",
+  "trigger_to_start": {
+    "n": 10,
+    "mean_ms": 1580.29,
+    "p95_ms": 1796.19,
+    "max_ms": 1802.09
+  },
+  "small_run_duration": {
+    "n": 10,
+    "mean_ms": 222.65,
+    "p95_ms": 244.66,
+    "max_ms": 408.06
+  },
+  "peak_rss_mb": 255.3,
+  "database_bytes": 2644856
+}

@@ -227,14 +227,14 @@ erDiagram
 
 | 实体 | 关键字段 | 说明 |
 | --- | --- | --- |
-| `Credential` | `team_id`, `git_server_id`, `name`, `kind`, `username`, `secret_ciphertext`, `key_version`, `status`, `last_checked_at`, `last_error` | `kind ∈ token / basic / ssh_key`；`status ∈ valid / invalid / unknown` |
+| `Credential` | `team_id`, `git_server_id`, `name`, `kind`, `username`, `secret_ciphertext`, `key_version`, `secret_version`, `status`, `last_checked_at`, `last_error` | `kind ∈ token / basic / ssh_key`；`status ∈ valid / invalid / unknown` |
 | （续）到期与轮转 | `expires_at?`, `expiry_reminder_enabled`, `reminder_days`, `rotation_enabled`, `rotation_threshold_days`, `rotation_period_days`, `rotation_state`, `last_rotated_at`, `next_rotation_at?` | 见第 11 节 |
-| `SyncJob` | `team_id`, `name`, `version`, `mode`, `mirror_namespaces[]`, `enabled`, `poll_interval`, `reconcile_interval`, `timeout`, `source_fingerprint`, `next_probe_at`, `probe_lease_*`, `last_probe_*`, `next_reconcile_at`, `health`, `retry_attempt`, `current_revision_id` | `mode ∈ mirror / mapping`；`health ∈ healthy / failing` |
+| `SyncJob` | `team_id`, `name`, `version`, `mode`, `mirror_namespaces[]`, `enabled`, `poll_interval`, `reconcile_interval`, `timeout`, `source_fingerprint`, `next_probe_at`, `probe_lease_*`, `probe_credential_version`, `last_probe_*`, `next_reconcile_at`, `health`, `retry_attempt`, `current_revision_id` | `mode ∈ mirror / mapping`；`health ∈ healthy / failing` |
 | `JobRemote` | `job_id`, `role`, `name`, `git_server_id`, `repo_path`, `credential_id`, `enabled` | `role ∈ source / target` |
 | `SyncRule` | `job_id`, `position`, `source_pattern`, `target_pattern`, `excludes[]`, `non_ff`, `prune`, `target_remote_ids[]` | 仅映射模式使用；`id` 在编辑中保持不变 |
 | `JobConfigRevision` | `job_id`, `number`, `content_hash`, `snapshot`, `created_by`, `created_at` | 不可变；见第 14.1 节 |
 | `Webhook` | `job_id`, `public_id`, `secret_hash`, `enabled` | `public_id` 为随机不可猜测值 |
-| `Run` | `job_id`, `team_id`, `config_revision_id`, `dry_run`, `status`, `scope`, `worker_id`, `lease_token`, `lease_expires_at`, `not_before`, `preferred_worker_id`, `started_at`, `finished_at`, `error_code`, `error_message`, `has_changes`, `log_path`, `log_size`, `log_truncated` | 见第 9 节 |
+| `Run` | `job_id`, `team_id`, `config_revision_id`, `dry_run`, `status`, `scope`, `worker_id`, `lease_token`, `lease_expires_at`, `not_before`, `preferred_worker_id`, `credential_versions`, `started_at`, `finished_at`, `error_code`, `error_message`, `has_changes`, `log_path`, `log_size`, `log_truncated` | 见第 9 节 |
 | `RunTrigger` | `run_id`, `type`, `actor_user_id`, `refs[]`, `detail`, `created_at` | `type ∈ manual / poll / webhook / reconcile / retry / config` |
 | `RefResult` | `run_id`, `target_remote_id`, `rule_key`, `source_ref`, `source_sha`, `target_ref`, `old_sha`, `new_sha`, `action`, `status`, `reason_code`, `message`, `scanned_at` | 历史记录，每次运行每个 ref 一行，含 `noop`；见第 8.4、14.3 节 |
 | `RefState` | `job_id`, `target_remote_id`, `target_ref`, `rule_key`, `source_ref`, `source_sha`, `target_sha`, `action`, `status`, `reason_code`, `scanned_at`, `last_run_id`, `changed_at` | 每个目标 ref 的最新状态，`(target_remote_id, target_ref)` 唯一；`status` 比 Ref 结果多一个 `invalid`；见第 14.4 节 |
@@ -499,13 +499,16 @@ sequenceDiagram
 ### 8.3 快进判定
 
 - 将需要的源 ref fetch 到本地缓存的私有命名空间 `refs/code-syncer/source/*`。
+  缓存中已指向列表所示 sha 的 ref 不再 fetch，全部相同时跳过 fetch：没有变化的
+  运行因此不随 ref 数量做无用的协商。
   fetch 之前先删除该命名空间中源端已不存在的 ref，避免缓存无限增长，
   也避免旧 ref 与新 ref 的目录/文件冲突（如 `release` 与 `release/1.0`）。
 - 源 ref 在读取列表之后、fetch 之前被删除时，重新读取源端列表并继续，
   不让一个消失的 ref 使整个运行失败；连续多次仍如此时，以可重试的错误结束。
 - 目标旧 sha 不在本地对象库中时，它一定不属于源端历史，直接判定为非快进，
-  无需 fetch 目标端。
-- 否则使用 `git merge-base --is-ancestor <old> <new>` 判定。
+  无需 fetch 目标端。全部旧 sha 用一次 `git cat-file --batch-check` 检查。
+- 否则使用 `git merge-base --is-ancestor <old> <new>` 判定；同一对
+  `(旧 sha, 新 sha)` 在多个目标仓库上只判定一次。
 - 对于 `refs/tags/*`，已存在 tag 指向变化一律视为非快进。
 - 非快进项按规则的 `non_ff` 处理：`reject` 判为失败，`skip` 判为跳过，
   `force` 记为 `force_update`。
@@ -609,6 +612,13 @@ Git 报错按错误信息归类，只识别少量确定的报错（每个模式�
 
 运行出现 `AUTH_FAILED` 时，将对应凭据标记为 `invalid` 并产生凭据失效事件
 （`REQ-SRV-03`）；凭据处于轮转流程中时除外（第 11.3 节）。
+
+凭据的密钥或用户名每次修改，`Credential.secret_version` 加一。领取运行与探测时，
+Server 记下下发的每个凭据的版本（`Run.credential_versions`、
+`SyncJob.probe_credential_version`）；收到 `AUTH_FAILED` 时，只有凭据当前版本
+仍等于下发时的版本才标记 `invalid`。否则用户在运行期间刚换上的新密钥，会被
+用旧密钥执行的运行覆盖为失效。版本记录在 Server 上而不由 Worker 回传，
+旧版 Worker 也不需要改动。
 
 ## 9. 调度与队列
 
@@ -1232,22 +1242,28 @@ docs/        需求、设计、ADR
 
 开发约定：
 
-- **Git 操作按仓库批量执行**：每个远程仓库一次 `ls-remote`，源仓库一次
-  `fetch`（refspec 从标准输入传入），推送按批次进行，每批 100 个 ref。
+- **Git 操作按仓库批量执行**：每个远程仓库一次 `ls-remote`，源仓库最多一次
+  `fetch`（refspec 从标准输入传入），推送按批次进行，每批 500 个 ref。
+  批次大小是权衡：每次推送有固定开销（认证、ref 通告、协商），批次越大次数越少；
+  但一次推送整体失败时影响整批。首轮性能测试中，每批 100 个改为 500 个使大批量
+  推送耗时减少约四分之一（`docs/perf/`）。`git push` 只能从命令行接收 ref，
+  而 Windows 的整条命令行不超过 32767 个字符，因此批次同时受 ref 参数总长度
+  限制：整条命令行（含 Git 路径、配置参数与远端地址）在 Windows 上不超过
+  30000 个字符，其他平台不超过 256 KiB。
   新增的逐 ref 处理 MUST 说明为什么不能批量。
 - **数据库按运行批量读写**：Ref 结果批量插入；避免在循环中逐条查询（N+1）；
   调度与领取相关的查询要有索引支撑。
 - **接口与界面分页**：运行列表、Ref 结果、变更历史都使用游标分页。
 
-已知的潜在热点，在性能测试中重点测量：
+潜在热点及首轮性能测试（`docs/perf/2026-12-m2.md`）的结论：
 
 | 位置 | 现状 | 风险 |
 | --- | --- | --- |
-| 快进判定 | 每个已变化的 ref 启动两个 Git 子进程 | 大量 ref 同时变化时耗时随数量线性增长；可改为批量判定 |
+| 快进判定 | 存在性一次批量检查；每对不同的 `(旧, 新)` 一个 `merge-base` 子进程 | 5000 个 ref 全部变化时约 4.5 s，可接受 |
 | Ref 结果 | 每次运行为每个目标上的每个 ref 写一行，含"无变化"（`REQ-AUD-02`） | 5000 ref × 2 目标即每次运行 1 万行；"无变化"记录保留 7 天以限制总量 |
 | Ref 当前状态 | 每次运行更新涉及的每一行 | 同样随 ref 数量线性增长；需按作业批量读取后批量写入 |
-| 结果上报 | Worker 一次上报全部 Ref 结果 | 单个请求体较大，Server 在一个事务中写入 |
-| 轮询 | 每次轮询对源仓库执行完整的 `ls-remote` | 1000 个作业 × 5 分钟，Worker 每秒约 3 次 `ls-remote` |
+| 结果上报 | Worker 一次上报全部 Ref 结果 | 1 万条时 Server 写入 0.5–0.7 s |
+| 轮询 | 每次轮询对源仓库执行完整的 `ls-remote` | 需要每秒约 3.3 次；4 个并发探测实测约 30 次/秒 |
 
 性能测试：
 

@@ -159,12 +159,19 @@ def _lease_one(
     ):
         db.rollback()
         return None  # another worker leased it, or the job changed meanwhile
+    versions: dict[str, int] = {}
     try:
-        remote = run_service.remote_spec(db, source, server, job.team_id, vault)
+        remote = run_service.remote_spec(db, source, server, job.team_id, vault, versions)
     except ValueError as exc:
         db.rollback()
         _record_error(db, item, ErrorCode.INTERNAL_ERROR, f"cannot probe: {exc}")
         return None
+    db.execute(
+        update(SyncJob)
+        .where(SyncJob.id == item.job_id)
+        .values(probe_credential_version=versions.get(source["credential_id"]))
+        .execution_options(synchronize_session=False)
+    )
     db.commit()
     from code_syncer.server.services.jobs import rules_from_snapshot
 
@@ -244,7 +251,9 @@ def report_probe(db: Session, job_id: str, report: ProbeReport) -> bool:
         job.probe_error_code = code.value
         job.probe_error_message = message
         if code is ErrorCode.AUTH_FAILED:
-            _invalidate_source_credential(db, job, report.revision, message)
+            _invalidate_source_credential(
+                db, job, report.revision, job.probe_credential_version, message
+            )
         return False
     job.probe_error_code = None
     job.probe_error_message = None
@@ -257,7 +266,9 @@ def report_probe(db: Session, job_id: str, report: ProbeReport) -> bool:
     return True
 
 
-def _invalidate_source_credential(db: Session, job: SyncJob, revision: int, message: str) -> None:
+def _invalidate_source_credential(
+    db: Session, job: SyncJob, revision: int, version: int | None, message: str
+) -> None:
     """AUTH_FAILED marks the probed source's credential invalid (design §8.8)."""
     snapshot = db.scalar(
         select(JobConfigRevision.snapshot).where(
@@ -269,7 +280,7 @@ def _invalidate_source_credential(db: Session, job: SyncJob, revision: int, mess
     for remote in snapshot["remotes"]:
         if remote["role"] == "source":
             cred = db.get(Credential, remote["credential_id"])
-            if cred is not None:
+            if cred is not None and not run_service.changed_since(cred, version):
                 cred.status = "invalid"
                 cred.last_checked_at = utcnow()
                 cred.last_error = message

@@ -222,14 +222,19 @@ def update_credential(
     fields = body.model_dump(exclude_unset=True)
     if "name" in fields and body.name:
         cred.name = body.name
-    if "username" in fields and body.username is not None:
+    if "username" in fields and body.username is not None and body.username != cred.username:
         cred.username = body.username
+        # In SQL: two saves at once must not lose a bump. A run or probe handed the old
+        # username or secret then cannot invalidate the new one (design §8.8).
+        cred.secret_version = Credential.secret_version + 1
+        cred.status, cred.last_error = "unknown", None
     if "expires_at" in fields:
         cred.expires_at = body.expires_at
     if body.secret is not None:
         cred.secret_ciphertext, cred.key_version = vault.encrypt(
             body.secret, f"credential:{cred.id}"
         )
+        cred.secret_version = Credential.secret_version + 1
         cred.status, cred.last_error = "unknown", None
     try:
         ctx.db.flush()

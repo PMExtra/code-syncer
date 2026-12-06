@@ -1,0 +1,56 @@
+{
+  "database": "sqlite",
+  "jobs": 1000,
+  "create_jobs": {
+    "wall_s": 9.528,
+    "cpu_s": 9.374,
+    "child_cpu_s": 0.0,
+    "per_job_ms": 9.53
+  },
+  "server_probe_cycle": {
+    "wall_s": 6.13,
+    "cpu_s": 6.093,
+    "child_cpu_s": 0.0,
+    "claim_64": {
+      "n": 16,
+      "mean_ms": 41.82,
+      "p95_ms": 47.34,
+      "max_ms": 47.64
+    },
+    "report": {
+      "n": 1000,
+      "mean_ms": 5.45,
+      "p95_ms": 6.58,
+      "max_ms": 8.67
+    },
+    "probes_per_s": 163.1
+  },
+  "idle_claim": {
+    "n": 50,
+    "mean_ms": 6.65,
+    "p95_ms": 7.84,
+    "max_ms": 8.47
+  },
+  "end_to_end_probes": {
+    "wall_s": 31.729,
+    "cpu_s": 14.786,
+    "child_cpu_s": 77.749,
+    "probes": 1000,
+    "probes_per_s": 31.5
+  },
+  "schedule_reconciles": {
+    "wall_s": 1.424,
+    "cpu_s": 1.419,
+    "child_cpu_s": 0.0,
+    "queued": 1000
+  },
+  "claim_with_backlog": {
+    "n": 10,
+    "mean_ms": 11.97,
+    "p95_ms": 14.83,
+    "max_ms": 16.14
+  },
+  "runs_first_page_s": 0.012,
+  "peak_rss_mb": 255.3,
+  "database_bytes": 8557440
+}

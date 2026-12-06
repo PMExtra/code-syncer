@@ -12,7 +12,7 @@ from code_syncer.core.errors import ErrorCode
 from code_syncer.core.plan import Action, ItemStatus
 from code_syncer.core.protocol import ProbeReport, RefResultReport, RunResultReport
 from code_syncer.server.background import BackgroundLoop
-from code_syncer.server.models import Run, RunTrigger, SyncJob, utcnow
+from code_syncer.server.models import Credential, Run, RunTrigger, SyncJob, utcnow
 from code_syncer.server.services import probes as probe_service
 from code_syncer.server.services import runs as run_service
 from code_syncer.server.services.probes import schedule_reconciles
@@ -392,6 +392,71 @@ def test_one_broken_reconcile_does_not_block_the_others(
     with p.app.state.sessionmaker() as db:
         assert schedule_reconciles(db) == 1
     assert _runs(p, fine) == [("queued", ["reconcile"])] and _runs(p, broken) == []
+
+
+def test_auth_failure_with_a_replaced_secret_leaves_the_credential_alone(
+    platform: Platform, zones: Zones
+) -> None:
+    """design §8.8: a run or probe handed the old secret must not invalidate the new one."""
+    p = platform
+    job_id = zones.job("j")
+    cred = p.t(f"/credentials/{zones.cred['near']}")
+    client = p.agent.client
+
+    # A probe leased with the old secret reports after the secret was replaced.
+    [probe] = client.claim_work(0, 1).probes
+    p.api.call("PATCH", cred, 200, json={"secret": "replaced"})
+    failed = ProbeReport(
+        lease_token=probe.lease_token, revision=probe.revision, error_code=ErrorCode.AUTH_FAILED
+    )
+    client.report_probe(job_id, failed)
+    assert p.api.get(cred)["status"] == "unknown"
+    assert _job(p, job_id)["probe_error"]["code"] == "AUTH_FAILED"  # still worth showing
+
+    # The same for a run.
+    zones.sync(job_id)
+    [spec] = client.claim(1)
+    p.api.call("PATCH", cred, 200, json={"secret": TOKEN})
+    source = next(r for r in spec.remotes if r.role == "source")
+    report = RunResultReport(
+        lease_token=spec.lease_token, error_code=ErrorCode.AUTH_FAILED, error_remote_id=source.id
+    )
+    client.report(spec.run_id, report)
+    assert p.api.get(cred)["status"] == "unknown"
+
+    # With the secret it was handed, the failure does count.
+    zones.sync(job_id)
+    [spec] = client.claim(1)
+    client.report(spec.run_id, report.model_copy(update={"lease_token": spec.lease_token}))
+    assert p.api.get(cred)["status"] == "invalid"
+
+
+def test_credential_versions_count_every_change(platform: Platform, zones: Zones) -> None:
+    """design §8.8: the secret and the username both change what a run authenticates
+    with; a corrected username also clears an invalid status."""
+    p = platform
+    cred_id = zones.cred["near"]
+    cred = p.t(f"/credentials/{cred_id}")
+
+    def version() -> int:
+        with p.app.state.sessionmaker() as db:
+            found = db.get(Credential, cred_id)
+            assert found is not None
+            return int(found.secret_version)
+
+    assert version() == 1
+    p.api.call("PATCH", cred, 200, json={"secret": "s2"})
+    p.api.call("PATCH", cred, 200, json={"name": "renamed"})  # not an authentication change
+    assert version() == 2
+    with p.app.state.sessionmaker() as db:
+        found = db.get(Credential, cred_id)
+        assert found is not None
+        found.status = "invalid"
+        db.commit()
+    assert p.api.call("PATCH", cred, 200, json={"username": "other"})["status"] == "unknown"
+    assert version() == 3
+    p.api.call("PATCH", cred, 200, json={"username": "other2", "secret": "s3"})
+    assert version() == 4  # one save, one new version
 
 
 def _fingerprint(p: Platform, job_id: str) -> str | None:
