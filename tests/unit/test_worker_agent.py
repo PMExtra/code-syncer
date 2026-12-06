@@ -19,7 +19,7 @@ from code_syncer.core.protocol import (
 )
 from code_syncer.worker import agent as agent_module
 from code_syncer.worker.agent import WorkerAgent
-from code_syncer.worker.client import LeaseLost, WorkerClient
+from code_syncer.worker.client import LeaseLost, ProtocolError, WorkerClient
 
 
 class FakeClient:
@@ -163,3 +163,119 @@ def test_local_server_is_dialled_without_the_environment_proxy(
     assert not trusts_env("http://localhost:8080")
     assert not trusts_env("http://192.168.1.10:8080", local=True)  # built-in worker
     assert trusts_env("https://sync.example.com")
+
+
+def _client(handler: Any) -> WorkerClient:
+    http = httpx.Client(base_url="http://server", transport=httpx.MockTransport(handler))
+    return WorkerClient("http://server", "tok", http=http)
+
+
+def test_unexpected_success_body_is_a_protocol_error() -> None:
+    """A proxy page answered with 200 is not a claim response (M1 leftover 6)."""
+    client = _client(lambda request: httpx.Response(200, text="<html>portal</html>"))
+    with pytest.raises(ProtocolError, match="200 response to /worker/v1/claim"):
+        client.claim(1)
+    wrong_shape = _client(lambda request: httpx.Response(200, json={"runs": "none"}))
+    with pytest.raises(ProtocolError):
+        wrong_shape.renew("run1", "lease")
+
+
+def test_claim_loop_survives_unexpected_responses(tmp_path: Path) -> None:
+    claims: list[int] = []
+    stop = threading.Event()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/claim"):
+            claims.append(1)
+            if len(claims) == 1:
+                return httpx.Response(200, text="<html>portal</html>")
+            if len(claims) == 2:
+                raise RuntimeError("something nobody expected")
+            stop.set()
+            return httpx.Response(200, json={"runs": []})
+        return httpx.Response(200, json={"status": "active"})
+
+    agent = WorkerAgent(_client(handler), tmp_path, poll_seconds=0.01)
+    loop = threading.Thread(target=agent.run_forever, args=(stop,), daemon=True)
+    loop.start()
+    loop.join(timeout=10)
+    assert not loop.is_alive() and len(claims) >= 3  # it kept claiming until stopped
+
+
+def test_result_with_a_garbled_reply_is_sent_again(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A proxy page answered with 200 has not delivered the result (REQ-AUD-03)."""
+    client = FakeClient([ProtocolError("garbled")])
+    _agent(client, tmp_path, monkeypatch).execute(_spec())
+    assert client.report_calls == 2 and len(client.reports) == 1
+
+    # If the Server had taken it after all, the repeat is refused and the loop ends.
+    accepted = FakeClient([ProtocolError("garbled"), LeaseLost("already reported")])
+    _agent(accepted, tmp_path, monkeypatch).execute(_spec())
+    assert accepted.report_calls == 2
+
+
+def test_claimed_run_that_cannot_be_started_gives_its_slot_back(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    stop = threading.Event()
+
+    class Client:
+        def heartbeat(self, running: int) -> None:
+            pass
+
+        def claim(self, max_runs: int) -> list[RunSpec]:
+            stop.set()
+            return [_spec()]
+
+    class BrokenPool:
+        def __init__(self, *_: Any, **__: Any) -> None:
+            pass
+
+        def __enter__(self) -> BrokenPool:
+            return self
+
+        def __exit__(self, *_: Any) -> None:
+            pass
+
+        def submit(self, *_: Any) -> None:
+            raise RuntimeError("cannot schedule new futures after shutdown")
+
+    monkeypatch.setattr(agent_module, "ThreadPoolExecutor", BrokenPool)
+    agent = WorkerAgent(Client(), tmp_path, poll_seconds=0.01)  # type: ignore[arg-type]
+    agent.run_forever(stop)
+    assert agent._active == 0
+
+
+def test_garbled_replies_that_never_reach_the_server_stay_a_warning(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Only a 409 from the Server suggests the result was stored; a timeout does not."""
+    client = FakeClient([ProtocolError("garbled"), LeaseLost("already reported")])
+    agent = _agent(client, tmp_path, monkeypatch)
+    with caplog.at_level("INFO"):
+        agent.execute(_spec())
+    assert "result likely stored" in caplog.text and "abandoned" not in caplog.text
+
+    caplog.clear()
+    lost = threading.Event()
+
+    class GarbledThenKeeperGivesUp(FakeClient):
+        def report(self, run_id: str, report: RunResultReport) -> None:
+            self.report_calls += 1
+            lost.set()  # meanwhile, the lease keeper's renewals timed out
+            raise ProtocolError("garbled")
+
+    stuck = GarbledThenKeeperGivesUp([])
+    stuck_agent = _agent(stuck, tmp_path, monkeypatch)
+    with caplog.at_level("INFO"):
+        stuck_agent._deliver(_spec(), RunResultReport(lease_token="lease"), _NoLog(), lost)  # type: ignore[arg-type]
+    assert stuck.report_calls == 1
+    assert "abandoned run run1: lease lost" in caplog.text
+    assert "likely stored" not in caplog.text
+
+
+class _NoLog:
+    def flush(self) -> None:
+        pass

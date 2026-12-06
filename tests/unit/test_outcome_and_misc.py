@@ -190,3 +190,29 @@ def test_req_exe_03_unknown_errors_are_retried_once() -> None:
     assert decide_retry(RunStatus.PARTIAL, None, mixed, attempt=1).scope == ["refs/heads/b"]
     assert not decide_retry(RunStatus.FAILED, ErrorCode.INTERNAL_ERROR, [], attempt=0).retry
     assert not decide_retry(RunStatus.FAILED, ErrorCode.ACCESS_DENIED, [], attempt=0).retry
+
+
+def test_req_exe_03_streak_ends_when_nothing_could_be_retried() -> None:
+    """Design §9.4: only permanent failures end the streak; exhausted retries do not."""
+    rejected = [item(ItemStatus.FAILED, code=ErrorCode.NON_FAST_FORWARD)]
+    over = decide_retry(RunStatus.PARTIAL, None, rejected, attempt=3)
+    assert not over.retry and over.streak_over
+    assert decide_retry(RunStatus.FAILED, ErrorCode.AUTH_FAILED, [], attempt=2).streak_over
+
+    transient = [item(ItemStatus.FAILED, code=ErrorCode.NETWORK_ERROR)]
+    exhausted = decide_retry(RunStatus.FAILED, None, transient, attempt=3)
+    assert not exhausted.retry and not exhausted.streak_over
+    unknown = decide_retry(RunStatus.FAILED, ErrorCode.UNKNOWN_ERROR, [], attempt=1)
+    assert not unknown.retry and not unknown.streak_over
+    assert not decide_retry(RunStatus.PARTIAL, None, transient, attempt=0).streak_over
+
+
+def test_req_exe_03_one_retryable_failure_of_a_ref_is_enough() -> None:
+    """The same source ref may fail differently on two targets; either may be retried."""
+    two_targets = [
+        item(ItemStatus.FAILED, code=ErrorCode.NETWORK_ERROR),
+        item(ItemStatus.FAILED, code=ErrorCode.NON_FAST_FORWARD),
+    ]
+    for items in (two_targets, two_targets[::-1]):
+        d = decide_retry(RunStatus.FAILED, None, items, attempt=0)
+        assert d.retry and d.scope == ["refs/heads/a"] and not d.streak_over

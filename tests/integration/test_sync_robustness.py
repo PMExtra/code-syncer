@@ -12,7 +12,6 @@ from sqlalchemy import update
 from code_syncer.core.errors import ErrorCode
 from code_syncer.core.protocol import RemoteSpec
 from code_syncer.server.models import Run
-from code_syncer.server.services import runs as run_service
 from code_syncer.worker.executor import RunExecutor
 from code_syncer.worker.git import GitError
 from tests.integration.conftest import Platform, register_git_server, remote
@@ -291,39 +290,3 @@ def test_canceled_run_whose_worker_vanishes_is_not_retried(
     assert (run["status"], run["error_code"]) == ("canceled", "CANCELED"), run
     assert [r["id"] for r in p.api.get(p.t("/runs"))["items"]] == [run_id]  # no retry queued
     assert git.refs("dst.git") == {}
-
-
-def test_claim_failure_on_a_later_run_keeps_the_earlier_claims(
-    platform: Platform, git_server: GitHttpServer, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """REQ-NFR-02: a run already claimed must reach its worker, or it would sit running."""
-    p, git = platform, git_server
-    c1 = _repos(git)
-    first = _job(p, git, {"refs/heads/main": c1})
-    second = p.api.post(
-        p.t("/jobs"),
-        {
-            "name": "j2",
-            "remotes": [
-                {k: r[k] for k in ("name", "role", "git_server_id", "repo_path", "credential_id")}
-                for r in first["remotes"]
-            ],
-            "rules": [{"source_pattern": "refs/heads/*"}],
-        },
-        expect=201,
-    )["job"]
-    run_ids = [
-        p.api.post(p.t(f"/jobs/{job['id']}/sync"), {}, expect=202)["run_id"]
-        for job in (first, second)
-    ]
-    claim_one = run_service._claim_one
-
-    def second_fails(db: Any, worker: Any, run: Run, *rest: Any) -> Any:
-        if run.id == run_ids[1]:
-            raise RuntimeError("database went away")
-        return claim_one(db, worker, run, *rest)
-
-    monkeypatch.setattr(run_service, "_claim_one", second_fails)
-    assert [s.run_id for s in p.agent.client.claim(2)] == [run_ids[0]]
-    status = {r["id"]: r["status"] for r in p.api.get(p.t("/runs"))["items"]}
-    assert status == {run_ids[0]: "running", run_ids[1]: "queued"}

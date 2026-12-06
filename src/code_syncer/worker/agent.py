@@ -13,7 +13,7 @@ import httpx
 from code_syncer.core.errors import ErrorCode
 from code_syncer.core.protocol import RunResultReport, RunSpec
 from code_syncer.core.redact import redact
-from code_syncer.worker.client import LeaseLost, WorkerClient
+from code_syncer.worker.client import LeaseLost, ProtocolError, WorkerClient
 from code_syncer.worker.executor import RunExecutor
 from code_syncer.worker.git import Control, GitSession
 
@@ -87,9 +87,18 @@ class WorkerAgent:
                         for spec in self.client.claim(free):
                             with self._lock:
                                 self._active += 1
-                            pool.submit(self._execute_counted, spec)
-                except (httpx.HTTPError, LeaseLost) as exc:
+                            try:
+                                pool.submit(self._execute_counted, spec)
+                            except BaseException:
+                                with self._lock:  # never ran: give its slot back
+                                    self._active -= 1
+                                raise
+                except (httpx.HTTPError, LeaseLost, ProtocolError) as exc:
                     log.warning("server unreachable: %s", exc)
+                except Exception:
+                    # Whatever goes wrong, the loop must outlive it: a worker that has
+                    # quietly stopped claiming looks healthy but runs nothing.
+                    log.exception("claim loop iteration failed")
                 stop.wait(self.poll_seconds)
 
     def _execute_counted(self, spec: RunSpec) -> None:
@@ -106,6 +115,7 @@ class WorkerAgent:
         control = Control(deadline=time.monotonic() + spec.timeout_seconds)
         run_log = _RunLog(self.client, spec, secrets)
         lost = threading.Event()
+        refused = threading.Event()  # set with ``lost`` when the Server answered 409
         done = threading.Event()
 
         def keep_lease() -> None:
@@ -119,10 +129,11 @@ class WorkerAgent:
                         control.cancel.set()
                     run_log.flush()
                 except LeaseLost:
+                    refused.set()
                     lost.set()
                     control.cancel.set()
                     return
-                except httpx.HTTPError as exc:
+                except (httpx.HTTPError, ProtocolError) as exc:
                     log.warning("lease renewal failed for %s: %s", spec.run_id, exc)
                     if time.monotonic() - renewed > spec.lease_seconds:
                         # Unrenewed for a whole lease: the Server has given the run up.
@@ -136,7 +147,7 @@ class WorkerAgent:
         keeper.start()
         try:
             report = self._run(spec, control, run_log, secrets)
-            self._deliver(spec, report, run_log, lost)
+            self._deliver(spec, report, run_log, lost, refused)
         finally:
             done.set()
             keeper.join()
@@ -160,7 +171,12 @@ class WorkerAgent:
             git.close()
 
     def _deliver(
-        self, spec: RunSpec, report: RunResultReport, run_log: _RunLog, lost: threading.Event
+        self,
+        spec: RunSpec,
+        report: RunResultReport,
+        run_log: _RunLog,
+        lost: threading.Event,
+        refused: threading.Event | None = None,
     ) -> None:
         """Report the result, retrying with backoff while the lease is held.
 
@@ -171,17 +187,27 @@ class WorkerAgent:
         """
         give_up_at = time.monotonic() + self.report_give_up_seconds
         delay = 1.0
+        garbled = False  # a 2xx reply we could not read: the result may have arrived
+        refused = refused or threading.Event()
         while not lost.is_set():
             try:
                 run_log.flush()
             except LeaseLost:
+                refused.set()
                 break
             except httpx.HTTPError as exc:  # the log must not hold back the result
                 log.warning("log upload failed for %s: %s", spec.run_id, exc)
             try:
                 self.client.report(spec.run_id, report)
                 return
+            except ProtocolError as exc:
+                # Not necessarily the Server: a proxy may have answered 2xx without passing
+                # the result on. Send it again; if the Server did take it, the next
+                # attempt is refused with 409 and ends the loop.
+                log.warning("result upload got an unexpected reply for %s: %s", spec.run_id, exc)
+                garbled = True
             except LeaseLost:
+                refused.set()
                 break
             except httpx.HTTPStatusError as exc:
                 if exc.response.status_code < 500:
@@ -195,4 +221,10 @@ class WorkerAgent:
                 return
             lost.wait(min(delay, self.report_retry_max_seconds))
             delay *= 2
-        log.warning("abandoned run %s: lease lost", spec.run_id)
+        if garbled and refused.is_set():
+            # The Server ended the lease itself, which it does when it stores a result.
+            log.info(
+                "run %s: lease ended after an unreadable reply; result likely stored", spec.run_id
+            )
+        else:
+            log.warning("abandoned run %s: lease lost", spec.run_id)

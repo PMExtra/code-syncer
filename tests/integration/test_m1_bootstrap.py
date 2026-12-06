@@ -58,6 +58,44 @@ def test_m1_all_in_one_bootstrap_and_sync(
     ]
 
 
+def test_all_in_one_on_a_specific_address_reaches_its_builtin_worker(
+    tmp_path: Path,
+    master_key_env: str,
+    database_url: str,
+    git_server: GitHttpServer,
+    request: pytest.FixtureRequest,
+) -> None:
+    """Design §10.1: listening on one address, the builtin worker dials that address.
+
+    127.0.0.2 is a loopback address the Server alone listens on: a worker dialling
+    127.0.0.1 instead would never claim the run.
+    """
+    port = free_port()
+    proc = Proc(
+        [
+            "all-in-one",
+            "--data-dir",
+            str(tmp_path / "data"),
+            "--host",
+            "127.0.0.2",
+            *("--port", str(port)),
+        ],
+        {"CODE_SYNCER_MASTER_KEY": master_key_env, "CODE_SYNCER_DATABASE__URL": database_url},
+    )
+    request.addfinalizer(proc.stop)
+    username = proc.wait_for(r"username: (\S+)").group(1)
+    password = proc.wait_for(r"password: (\S+)").group(1)
+    proc.wait_for(r"Uvicorn running on http://127\.0\.0\.2:")
+    admin = AdminHttp.first_login(f"http://127.0.0.2:{port}", username, password)
+    request.addfinalizer(admin.close)
+    git_server.create_repo("src")
+    git_server.create_repo("dst")
+    git_server.set_ref("src.git", "refs/heads/main", git_server.commit("src.git", "c1"))
+    target = admin.setup_job(git_server)
+    run = admin.sync_and_wait(target.job_id, timeout=30)
+    assert run["status"] == "succeeded", (run, proc.drain())
+
+
 def test_req_team_03_reset_password_cli(platform: Platform) -> None:
     """REQ-TEAM-03: CLI reset issues a new password that must be changed."""
     with platform.app.state.sessionmaker() as db:

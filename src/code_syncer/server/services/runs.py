@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import logging
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
-from sqlalchemy import and_, func, insert, or_, select, update
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy import Select, and_, func, insert, or_, select, update
+from sqlalchemy.exc import DBAPIError, IntegrityError, OperationalError
 from sqlalchemy.orm import Session
 
 from code_syncer.core.errors import ErrorCode
@@ -45,6 +46,7 @@ if TYPE_CHECKING:
 log = logging.getLogger(__name__)
 DEFAULT_TOKEN_USERNAME = "oauth2"  # noqa: S105 - a username, not a secret
 CLAIM_PAGE = 100
+CLAIM_CHUNK_MIN = 10  # candidates whose context is loaded together, at least
 
 
 class JobNotRunnable(Exception):
@@ -88,6 +90,8 @@ def trigger(
         merged = queued is not None
         if queued is not None:
             queued.scope = merge_scope(queued.scope, scope)
+            if trigger_type == "manual":
+                queued.not_before = None  # a person is waiting: skip a retry's backoff
             run = queued
         else:
             run = Run(id=new_id(), job_id=job.id, team_id=job.team_id, scope=scope)
@@ -167,6 +171,13 @@ def claim(
     vault: Vault,
     logs: RunLogStore,
 ) -> list[RunSpec]:
+    """Claim up to ``max_runs`` queued runs this worker can take (design §9.3).
+
+    The queue is walked page by page: runs this worker cannot take (other zones) at the
+    head must not hide the ones it can. Each page's jobs, revisions and servers are
+    loaded in a few queries, not per candidate. A candidate that fails unexpectedly is
+    failed itself, so it cannot make every later claim fail and block the queue.
+    """
     if worker.status != "active":
         return []
     running = (
@@ -183,7 +194,7 @@ def claim(
     now = utcnow()
     busy = select(Run.job_id).where(Run.status == RunStatus.RUNNING)
     queue = (
-        select(Run)
+        select(Run.id, Run.created_at, Run.job_id)
         .join(SyncJob, SyncJob.id == Run.job_id)
         .where(
             Run.status == RunStatus.QUEUED,
@@ -196,47 +207,175 @@ def claim(
         .limit(CLAIM_PAGE)
     )
     specs: list[RunSpec] = []
-    current: str | None = None
     try:
-        last: Run | None = None
-        # Walk the queue page by page: runs this worker cannot take (other zones) at
-        # the head must not hide the ones it can.
-        while len(specs) < capacity:
-            page = queue
-            if last is not None:
-                page = queue.where(
-                    or_(
-                        Run.created_at > last.created_at,
-                        and_(Run.created_at == last.created_at, Run.id > last.id),
-                    )
-                )
-            candidates = db.scalars(page).all()
-            for run in candidates:
-                if len(specs) >= capacity:
-                    break
-                current = run.id
-                spec = _claim_one(db, worker, run, settings, vault, logs)
-                if spec is not None:
-                    specs.append(spec)
-            current = None
-            if len(candidates) < CLAIM_PAGE:
-                break
-            last = candidates[-1]
-        db.commit()
-    except Exception:
-        log.exception("claim stopped at run %s", current or "(between runs)")
+        _walk_queue(db, worker, queue, capacity, specs, settings, vault, logs)
+    except Exception as exc:
+        if not _database_trouble(exc):
+            raise
+        # The database, not a run: leave the runs queued. Runs claimed so far are
+        # committed and must still reach the worker; with none, the worker sees an
+        # error and tries again later.
+        log.warning("database error while claiming; claim cut short", exc_info=True)
         db.rollback()
         if not specs:
             raise
-        # Runs claimed so far are committed and their specs must still reach the
-        # worker: a later failure ends the walk, not the call.
     return specs
+
+
+def _database_trouble(exc: BaseException) -> bool:
+    """Lock timeouts, deadlocks and lost connections: the database's fault, not a run's."""
+    return isinstance(exc, OperationalError) or (
+        isinstance(exc, DBAPIError) and exc.connection_invalidated
+    )
+
+
+def _walk_queue(
+    db: Session,
+    worker: Worker,
+    queue: Select[str, datetime, str],
+    capacity: int,
+    specs: list[RunSpec],
+    settings: Settings,
+    vault: Vault,
+    logs: RunLogStore,
+) -> None:
+    """Claim into ``specs`` until full, page by page and chunk by chunk."""
+    chunk_size = max(2 * capacity, CLAIM_CHUNK_MIN)
+    after: tuple[datetime, str] | None = None
+    while len(specs) < capacity:
+        page = queue
+        if after is not None:
+            page = queue.where(
+                or_(
+                    Run.created_at > after[0],
+                    and_(Run.created_at == after[0], Run.id > after[1]),
+                )
+            )
+        candidates = [_Candidate(r.id, r.created_at, r.job_id) for r in db.execute(page)]
+        db.commit()  # end the read transaction; every claim below is its own
+        # Context is loaded a chunk at a time: a worker with room for one run should
+        # not read a whole page of snapshots to claim the first candidate.
+        for start in range(0, len(candidates), chunk_size):
+            if len(specs) >= capacity:
+                return
+            chunk = candidates[start : start + chunk_size]
+            context = _ClaimContext.load(db, chunk)
+            for candidate in chunk:
+                if len(specs) >= capacity:
+                    return
+                try:
+                    spec = _claim_one(db, worker, candidate, context, settings, vault, logs)
+                except Exception as exc:
+                    if _database_trouble(exc):
+                        raise  # see claim()
+                    log.exception("cannot claim run %s; failing it", candidate.run_id)
+                    db.rollback()
+                    _fail_unclaimable(db, candidate.run_id, exc, settings)
+                    continue
+                if spec is not None:
+                    specs.append(spec)
+        if len(candidates) < CLAIM_PAGE:
+            return
+        after = (candidates[-1].created_at, candidates[-1].run_id)
+
+
+@dataclass(frozen=True)
+class _Candidate:
+    run_id: str
+    created_at: datetime
+    job_id: str
+
+
+@dataclass(frozen=True)
+class _JobRow:
+    id: str
+    team_id: str
+    current_revision_id: str | None
+
+
+@dataclass(frozen=True)
+class _RevisionRow:
+    id: str
+    number: int
+    snapshot: dict[str, Any]
+
+
+@dataclass(frozen=True)
+class _ServerRow:
+    id: str
+    name: str
+    provider: str
+    http_url: str | None
+    ca_bundle: str | None
+    zone_id: str
+
+
+@dataclass
+class _ClaimContext:
+    """What deciding and building the claims of one queue page needs, loaded in bulk.
+
+    Plain values rather than ORM objects: a rollback after a failed candidate expires
+    every loaded object, and reloading them one by one is what the bulk load avoids.
+    """
+
+    jobs: dict[str, _JobRow]
+    revisions: dict[str, _RevisionRow]
+    servers: dict[str, _ServerRow]
+
+    @classmethod
+    def load(cls, db: Session, candidates: list[_Candidate]) -> _ClaimContext:
+        job_ids = {c.job_id for c in candidates}
+        jobs = {
+            row.id: _JobRow(row.id, row.team_id, row.current_revision_id)
+            for row in db.execute(
+                select(SyncJob.id, SyncJob.team_id, SyncJob.current_revision_id).where(
+                    SyncJob.id.in_(job_ids)
+                )
+            )
+        }
+        revision_ids = {j.current_revision_id for j in jobs.values() if j.current_revision_id}
+        revisions = {
+            row.id: _RevisionRow(row.id, row.number, row.snapshot)
+            for row in db.execute(
+                select(
+                    JobConfigRevision.id, JobConfigRevision.number, JobConfigRevision.snapshot
+                ).where(JobConfigRevision.id.in_(revision_ids))
+            )
+        }
+        server_ids: set[str] = set()
+        for revision in revisions.values():
+            try:
+                server_ids |= _server_ids(revision.snapshot)
+            except (KeyError, TypeError):
+                continue  # a malformed snapshot fails its own candidate, not the page
+        servers = {
+            row.id: _ServerRow(
+                row.id, row.name, row.provider, row.http_url, row.ca_bundle, row.zone_id
+            )
+            for row in db.execute(
+                select(
+                    GitServer.id,
+                    GitServer.name,
+                    GitServer.provider,
+                    GitServer.http_url,
+                    GitServer.ca_bundle,
+                    GitServer.zone_id,
+                ).where(GitServer.id.in_(server_ids))
+            )
+        }
+        db.commit()
+        return cls(jobs, revisions, servers)
+
+
+def _server_ids(snapshot: dict[str, Any]) -> set[str]:
+    return {str(e["git_server_id"]) for e in snapshot["remotes"] if e["enabled"]}
 
 
 def _claim_one(
     db: Session,
     worker: Worker,
-    run: Run,
+    candidate: _Candidate,
+    context: _ClaimContext,
     settings: Settings,
     vault: Vault,
     logs: RunLogStore,
@@ -246,20 +385,24 @@ def _claim_one(
     Each claim is its own transaction: holding the row locks of several jobs at once
     could deadlock with a transaction that takes them in another order.
     """
-    job = db.get(SyncJob, run.job_id)
-    revision = db.get(JobConfigRevision, job.current_revision_id) if job else None
-    if job is None or revision is None:
+    resolved = _resolve(context, candidate)
+    if resolved is None or not _covers(worker, resolved[2]):
         return None
-    servers = _servers(db, revision)
-    if not worker.all_zones and not {s.zone_id for s in servers.values()} <= set(worker.zones):
-        return None  # REQ-EXE-04: only workers covering every remote zone
+    # The context was read a moment ago; a job saved since must run its new revision
+    # (REQ-EXE-01). One query per run about to be claimed, none for the others.
+    current = db.scalar(select(SyncJob.current_revision_id).where(SyncJob.id == candidate.job_id))
+    if current != resolved[0].current_revision_id:
+        resolved = _resolve(_ClaimContext.load(db, [candidate]), candidate)
+        if resolved is None or not _covers(worker, resolved[2]):
+            return None
+    job, revision, servers = resolved
     token = generate_token()
     started = utcnow()
     try:
         with db.begin_nested():
             result = db.execute(
                 update(Run)
-                .where(Run.id == run.id, Run.status == RunStatus.QUEUED)
+                .where(Run.id == candidate.run_id, Run.status == RunStatus.QUEUED)
                 .values(
                     status=RunStatus.RUNNING,
                     worker_id=worker.id,
@@ -267,7 +410,7 @@ def _claim_one(
                     lease_token_hash=token_digest(token),
                     lease_expires_at=started + timedelta(seconds=settings.lease_seconds),
                     started_at=started,
-                    log_path=logs.relative_path(run.id, run.created_at),
+                    log_path=logs.relative_path(candidate.run_id, candidate.created_at),
                 )
                 .execution_options(synchronize_session=False)
             )
@@ -275,10 +418,14 @@ def _claim_one(
                 return None
     except IntegrityError:
         return None  # another worker started this job concurrently
-    db.refresh(run)
+    run = db.get(Run, candidate.run_id, populate_existing=True)
+    if run is None:
+        raise RuntimeError(f"run {candidate.run_id} vanished while being claimed")
     try:
         spec = _build_spec(db, run, job, revision, servers, token, settings, vault)
     except Exception as exc:
+        if _database_trouble(exc):
+            raise  # the database, not this run: the rollback leaves it queued
         log.exception("cannot build run spec for %s", run.id)
         complete(db, run, [], ErrorCode.INTERNAL_ERROR, f"cannot build run spec: {exc}", settings)
         db.commit()
@@ -287,17 +434,64 @@ def _claim_one(
     return spec
 
 
-def _servers(db: Session, revision: JobConfigRevision) -> dict[str, GitServer]:
-    ids = {e["git_server_id"] for e in revision.snapshot["remotes"] if e["enabled"]}
-    return {s.id: s for s in db.scalars(select(GitServer).where(GitServer.id.in_(ids)))}
+def _resolve(
+    context: _ClaimContext, candidate: _Candidate
+) -> tuple[_JobRow, _RevisionRow, dict[str, _ServerRow]] | None:
+    job = context.jobs.get(candidate.job_id)
+    revision = context.revisions.get(job.current_revision_id or "") if job else None
+    if job is None or revision is None:
+        return None
+    return job, revision, {i: context.servers[i] for i in _server_ids(revision.snapshot)}
+
+
+def _covers(worker: Worker, servers: dict[str, _ServerRow]) -> bool:
+    """REQ-EXE-04: only workers covering every remote zone."""
+    return worker.all_zones or {s.zone_id for s in servers.values()} <= set(worker.zones)
+
+
+def _fail_unclaimable(db: Session, run_id: str, exc: Exception, settings: Settings) -> None:
+    """End a queued run that made claiming fail, so it stops blocking the queue."""
+    message = redact(f"cannot claim run: {type(exc).__name__}: {exc}")
+    try:
+        if not _lock_run(db, run_id, Run.status == RunStatus.QUEUED):
+            db.rollback()  # claimed, canceled or finished meanwhile: not ours to end
+            return
+        run = db.get(Run, run_id, populate_existing=True)
+        if run is None:
+            db.rollback()
+            return
+        complete(db, run, [], ErrorCode.INTERNAL_ERROR, message, settings)
+        db.commit()
+        return
+    except Exception:
+        log.exception("cannot complete unclaimable run %s; marking it failed directly", run_id)
+        db.rollback()
+    try:
+        # The bare minimum, without job health or retry: whatever broke the claim may
+        # also break the full completion.
+        db.execute(
+            update(Run)
+            .where(Run.id == run_id, Run.status == RunStatus.QUEUED)
+            .values(
+                status=RunStatus.FAILED,
+                finished_at=utcnow(),
+                error_code=ErrorCode.INTERNAL_ERROR,
+                error_message=message,
+            )
+            .execution_options(synchronize_session=False)
+        )
+        db.commit()
+    except Exception:
+        log.exception("cannot mark run %s failed; it stays queued", run_id)
+        db.rollback()
 
 
 def _build_spec(
     db: Session,
     run: Run,
-    job: SyncJob,
-    revision: JobConfigRevision,
-    servers: dict[str, GitServer],
+    job: _JobRow,
+    revision: _RevisionRow,
+    servers: dict[str, _ServerRow],
     token: str,
     settings: Settings,
     vault: Vault,
@@ -407,7 +601,8 @@ def report_result(
         items.append(item)
     error = ErrorCode.CANCELED if report.canceled else report.error_code
     job = db.get(SyncJob, run.job_id)
-    if job is not None and report.source_fingerprint:
+    # A dry run synced nothing: recording what it saw would make polling skip it.
+    if job is not None and report.source_fingerprint and not run.dry_run:
         job.source_fingerprint = report.source_fingerprint
     complete(
         db,
@@ -472,6 +667,8 @@ def complete(
             settings.retry_base_seconds,
             scope=run.scope,
         )
+        if decision.streak_over:
+            job.retry_attempt = 0
         if decision.retry and job.enabled and job.deleted_at is None:
             job.retry_attempt += 1
             trigger(

@@ -43,9 +43,13 @@ class RetryDecision:
     retry: bool
     scope: list[str] | None = None  # None means the whole job
     delay_seconds: float = 0.0
+    # Nothing in the run could have been retried: the streak of retryable failures is
+    # over and the job's retry count starts again from zero (design §9.4).
+    streak_over: bool = False
 
 
 NO_RETRY = RetryDecision(retry=False)
+STREAK_OVER = RetryDecision(retry=False, streak_over=True)
 
 
 def decide_retry(
@@ -67,15 +71,20 @@ def decide_retry(
         return NO_RETRY
     delay = base_delay * 2**attempt
     if run_error is not None:
-        retry = attempt < retry_limit(run_error, max_attempts)
-        return RetryDecision(True, None, delay) if retry else NO_RETRY
-    refs = {
-        i.source_ref
-        for i in items
-        if i.status is ItemStatus.FAILED and attempt < retry_limit(i.reason_code, max_attempts)
-    }
+        limit = retry_limit(run_error, max_attempts)
+        if limit == 0:
+            return STREAK_OVER
+        return RetryDecision(True, None, delay) if attempt < limit else NO_RETRY
+    limits: dict[str, int] = {}  # per source ref, the most retries any of its failures gets
+    for i in items:
+        if i.status is ItemStatus.FAILED:
+            limit = retry_limit(i.reason_code, max_attempts)
+            limits[i.source_ref] = max(limit, limits.get(i.source_ref, 0))
+    if not any(limits.values()):
+        return STREAK_OVER  # e.g. only refs rejected as non-fast-forward
+    refs = {ref for ref, limit in limits.items() if attempt < limit}
     if not refs:
-        return NO_RETRY
+        return NO_RETRY  # retryable failures, but out of retries
     if "" in refs:
         return RetryDecision(True, scope, delay)
     return RetryDecision(True, sorted(refs), delay)

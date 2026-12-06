@@ -6,6 +6,7 @@ import ssl
 from urllib.parse import urlsplit
 
 import httpx
+from pydantic import BaseModel, ValidationError
 
 from code_syncer import __version__
 from code_syncer.core.net import is_loopback_host
@@ -26,6 +27,24 @@ from code_syncer.core.protocol import (
 
 class LeaseLost(Exception):
     """The Server rejected our lease (409): abandon the run."""
+
+
+class ProtocolError(Exception):
+    """A successful response whose body is not the expected protocol message.
+
+    For example a proxy's HTML page answered with 200. Callers treat it like an
+    unreachable Server and try again later.
+    """
+
+
+def _parse[M: BaseModel](response: httpx.Response, model: type[M]) -> M:
+    try:
+        return model.model_validate(response.json())
+    except (ValueError, ValidationError) as exc:  # JSONDecodeError is a ValueError
+        raise ProtocolError(
+            f"unexpected {response.status_code} response to {response.request.url.path}: "
+            f"{type(exc).__name__}"
+        ) from exc
 
 
 class WorkerClient:
@@ -68,17 +87,17 @@ class WorkerClient:
 
     def claim(self, max_runs: int) -> list[RunSpec]:
         response = self._post("/worker/v1/claim", ClaimRequest(max_runs=max_runs))
-        return ClaimResponse.model_validate(response.json()).runs
+        return _parse(response, ClaimResponse).runs
 
     def renew(self, run_id: str, lease_token: str) -> LeaseResponse:
         response = self._post(
             f"/worker/v1/runs/{run_id}/lease", LeaseRequest(lease_token=lease_token)
         )
-        return LeaseResponse.model_validate(response.json())
+        return _parse(response, LeaseResponse)
 
     def log(self, run_id: str, lease_token: str, text: str) -> None:
         self._post(f"/worker/v1/runs/{run_id}/log", LogRequest(lease_token=lease_token, text=text))
 
     def report(self, run_id: str, report: RunResultReport) -> RunResultResponse:
         response = self._post(f"/worker/v1/runs/{run_id}/result", report)
-        return RunResultResponse.model_validate(response.json())
+        return _parse(response, RunResultResponse)
