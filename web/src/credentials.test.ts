@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import type { TeamGitServer } from "@/api/types";
-import { apiCapable, expiryFromDate, secretTooShort, suggestedScopes } from "@/credentials";
+import { apiCapable, expiryFromDate, kindAvailable, secretTooShort, suggestedScopes } from "@/credentials";
 
 const server = (provider: "gitlab" | "generic"): TeamGitServer => ({
   id: "s",
@@ -19,6 +19,16 @@ describe("credential form rules", () => {
     expect(secretTooShort("glpat-12345")).toBe(true); // 11 bytes
     expect(secretTooShort("glpat-123456")).toBe(false);
     expect(secretTooShort("令牌令牌")).toBe(false); // 12 bytes in UTF-8
+  });
+
+  it("offers each kind only where the server has its address (ADR-0022)", () => {
+    const httpOnly = server("gitlab");
+    const sshOnly = { ...server("generic"), http_url: null, ssh_url: "ssh://git@h" };
+    expect(kindAvailable(httpOnly, "token")).toBe(true);
+    expect(kindAvailable(httpOnly, "ssh_key")).toBe(false);
+    expect(kindAvailable(sshOnly, "ssh_key")).toBe(true);
+    expect(kindAvailable(sshOnly, "basic")).toBe(false);
+    expect(kindAvailable(undefined, "ssh_key")).toBe(true); // no server chosen yet
   });
 
   it("offers API integration for tokens on servers with an API (ADR-0020)", () => {

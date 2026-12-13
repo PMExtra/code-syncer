@@ -52,6 +52,8 @@ export interface GitServer {
   ssh_url: string | null;
   zone_id: string;
   default_access: Access;
+  has_ca_bundle: boolean;
+  ssh_host_keys: string[]; // "type SHA256:…" (design §8.9)
 }
 
 export interface GitServerInput {
@@ -61,6 +63,7 @@ export interface GitServerInput {
   ssh_url: string | null;
   zone_id: string;
   ca_bundle?: string | null;
+  ssh_known_hosts?: string | null;
   default_access: Access;
 }
 

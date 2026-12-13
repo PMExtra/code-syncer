@@ -373,7 +373,11 @@
     "RUN_FINISHED": "运行已结束",
     "TOO_MANY_REQUESTS": "请求过于频繁，请稍后再试",
     "NO_WORKER": "该区域没有在线的 Worker，暂时无法检测",
-    "JOB_DISABLED": "作业已停用"
+    "JOB_DISABLED": "作业已停用",
+    "SSH_URL_INVALID": "SSH 地址不正确：{message}",
+    "SSH_KNOWN_HOSTS_INVALID": "主机密钥不正确：{message}",
+    "SSH_KEY_INVALID": "无法使用该私钥：{message}",
+    "SSH_KEY_ENCRYPTED": "不支持带口令的私钥，请先去掉口令（ssh-keygen -p -N '' -f 私钥文件）"
   },
   "jobEdit": {
     "newTitle": "新建作业",
@@ -508,7 +512,18 @@
     "reminderDaysUnit": "天",
     "reminderDaysHint": "距到期不足这些天时，通知订阅了“凭据即将到期”的渠道。",
     "reminderApiHint": "到期时间取自检测结果；距到期不足这些天时，通知订阅了“凭据即将到期”的渠道。",
-    "reminderOn": "提醒"
+    "reminderOn": "提醒",
+    "sshUser": "登录用户",
+    "sshUserHint": "可选：默认取 SSH 地址中的用户，否则为 git",
+    "privateKey": "私钥",
+    "privateKeyHint": "粘贴 OpenSSH 或 PEM 格式的私钥（Ed25519、ECDSA 或 RSA）",
+    "noPassphrase": "不支持带口令的私钥，请先去掉口令（ssh-keygen -p -N '' -f 私钥文件）。保存后私钥不再显示。",
+    "publicKey": "公钥",
+    "publicKeyHint": "把公钥添加到 Git 服务器（例如部署密钥），并按作业需要授予读或写权限。",
+    "copy": "复制",
+    "copied": "已复制",
+    "copyFailed": "复制失败，请手动选择复制",
+    "noSshUrl": "该服务器未登记 SSH 地址，不能使用 SSH 私钥。"
   },
   "members": {
     "title": "成员",
@@ -605,7 +620,7 @@
       "editTitle": "修改服务器",
       "name": "名称",
       "provider": "类型",
-      "url": "HTTPS 地址",
+      "url": "HTTP(S) 地址",
       "zone": "区域",
       "defaultAccess": "默认访问级别",
       "teamAccess": "团队访问",
@@ -621,7 +636,14 @@
       "useDefault": "恢复默认",
       "chooseTeam": "选择团队",
       "override": "单独设置",
-      "deleteConfirm": "删除服务器“{name}”？"
+      "deleteConfirm": "删除服务器“{name}”？",
+      "sshUrl": "SSH 地址",
+      "urlsHint": "至少填写一个。Token 与用户名/密码凭据使用 HTTP(S) 地址，SSH 私钥凭据使用 SSH 地址；SSH 地址形如 ssh://git{'@'}主机:端口。",
+      "hostKeys": "主机密钥",
+      "hostKeysHint": "粘贴服务器的主机密钥，每行一个，例如 ssh-ed25519 AAAA…；也可以粘贴 ssh-keyscan 的输出",
+      "hostKeysKeep": "留空则保留以下已登记的密钥",
+      "hostKeysHelp": "只信任这里登记的密钥，请与服务器管理员核对指纹。",
+      "hostKeyCount": "{n} 个主机密钥"
     },
     "workers": {
       "add": "添加 Worker",

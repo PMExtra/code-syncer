@@ -109,7 +109,12 @@ onMounted(load);
         </template>
       </el-table-column>
       <el-table-column :label="t('credentials.kind')" width="120">
-        <template #default="{ row }">{{ t(`enums.credentialKind.${row.kind}`) }}</template>
+        <template #default="{ row }">
+          <div>{{ t(`enums.credentialKind.${row.kind}`) }}</div>
+          <el-tooltip v-if="row.ssh_fingerprint" :content="row.ssh_public_key">
+            <div class="mono fingerprint">{{ row.ssh_fingerprint }}</div>
+          </el-tooltip>
+        </template>
       </el-table-column>
       <el-table-column :label="t('credentials.status')" width="100">
         <template #default="{ row }">
@@ -176,6 +181,13 @@ onMounted(load);
 <style scoped>
 .spacer {
   flex: 1;
+}
+.fingerprint {
+  color: var(--el-text-color-secondary);
+  font-size: 11px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .tag {
   margin-left: 8px;

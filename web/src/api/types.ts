@@ -168,6 +168,9 @@ export interface Credential {
   reminder_days: number;
   created_at: string;
   usable: boolean;
+  // SSH key credentials: what to add to the git server (ADR-0022).
+  ssh_public_key: string | null;
+  ssh_fingerprint: string | null;
 }
 
 export interface CredentialInput {

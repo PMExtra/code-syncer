@@ -17,6 +17,7 @@ import {
   apiCapable,
   DEFAULT_REMINDER_DAYS,
   expiryFromDate,
+  kindAvailable,
   MIN_SECRET_BYTES,
   secretTooShort,
   suggestedScopes,
@@ -68,12 +69,15 @@ const lacksScope = computed(() => passed.value && !(result.value?.token?.scopes 
 // The platform would not describe the token: it has no API scope (design §11.1).
 const undescribed = computed(() => inspectionUndescribed(result.value));
 const problem = computed(() => inspectionProblem(result.value));
-const scopes = computed(() => suggestedScopes(server.value?.access, useApi.value));
+const isSsh = computed(() => form.kind === "ssh_key");
+const scopes = computed(() => (isSsh.value ? [] : suggestedScopes(server.value?.access, useApi.value)));
+const KINDS: CredentialKind[] = ["token", "basic", "ssh_key"];
 
 const canSave = computed(
   () =>
     form.name.trim() !== "" &&
     form.git_server_id !== "" &&
+    kindAvailable(server.value, form.kind) &&
     (form.kind !== "basic" || form.username.trim() !== "") &&
     !tooShort.value &&
     (useApi.value || !form.remind || form.expires !== "") &&
@@ -112,6 +116,25 @@ watch(
     if (!canApi.value) form.api = false;
   },
 );
+// A server without the kind's address: pick one it has (ADR-0022).
+watch(
+  () => form.git_server_id,
+  () => {
+    if (!editing && !kindAvailable(server.value, form.kind)) {
+      form.kind = KINDS.find((k) => kindAvailable(server.value, k)) ?? form.kind;
+    }
+  },
+);
+
+async function copyPublicKey(): Promise<void> {
+  if (!props.credential?.ssh_public_key) return;
+  try {
+    await navigator.clipboard.writeText(props.credential.ssh_public_key);
+    ElMessage.success(t("credentials.copied"));
+  } catch {
+    ElMessage.error(t("credentials.copyFailed"));
+  }
+}
 
 async function save(): Promise<void> {
   touched.value = true;
@@ -175,9 +198,11 @@ async function save(): Promise<void> {
       </el-form-item>
       <el-form-item :label="t('credentials.kind')">
         <el-radio-group v-model="form.kind" :disabled="editing">
-          <el-radio value="token">{{ t("enums.credentialKind.token") }}</el-radio>
-          <el-radio value="basic">{{ t("enums.credentialKind.basic") }}</el-radio>
+          <el-radio v-for="k in KINDS" :key="k" :value="k" :disabled="!kindAvailable(server, k)">
+            {{ t(`enums.credentialKind.${k}`) }}
+          </el-radio>
         </el-radio-group>
+        <div v-if="server && !kindAvailable(server, 'ssh_key')" class="help">{{ t("credentials.noSshUrl") }}</div>
       </el-form-item>
       <el-form-item v-if="canApi" :label="t('credentials.api')">
         <el-switch v-model="form.api" />
@@ -186,10 +211,37 @@ async function save(): Promise<void> {
       <el-form-item :label="t('credentials.name')" required>
         <el-input v-model="form.name" maxlength="100" class="wide" />
       </el-form-item>
-      <el-form-item :label="t('credentials.username')" :required="form.kind === 'basic'">
-        <el-input v-model="form.username" class="wide" :placeholder="form.kind === 'token' ? t('credentials.usernameOptional') : ''" />
+      <el-form-item :label="isSsh ? t('credentials.sshUser') : t('credentials.username')" :required="form.kind === 'basic'">
+        <el-input
+          v-model="form.username"
+          class="wide"
+          :placeholder="isSsh ? t('credentials.sshUserHint') : form.kind === 'token' ? t('credentials.usernameOptional') : ''"
+        />
       </el-form-item>
-      <el-form-item :label="form.kind === 'token' ? t('credentials.token') : t('credentials.password')" :required="!editing">
+      <el-form-item v-if="isSsh" :label="t('credentials.privateKey')" :required="!editing">
+        <el-input
+          v-model="form.secret"
+          type="textarea"
+          :rows="6"
+          autocomplete="off"
+          spellcheck="false"
+          class="wide key"
+          :placeholder="editing ? t('credentials.keepSecret') : t('credentials.privateKeyHint')"
+        />
+        <div v-if="touched && tooShort" class="bad">{{ t("credentials.tooShort", { n: MIN_SECRET_BYTES }) }}</div>
+        <div class="help">{{ t("credentials.noPassphrase") }}</div>
+      </el-form-item>
+      <el-form-item v-if="isSsh && credential?.ssh_public_key" :label="t('credentials.publicKey')">
+        <div class="public">
+          <code class="mono">{{ credential.ssh_public_key }}</code>
+          <div class="help">
+            {{ credential.ssh_fingerprint }}
+            <el-button size="small" text type="primary" @click="copyPublicKey">{{ t("credentials.copy") }}</el-button>
+          </div>
+          <div class="help">{{ t("credentials.publicKeyHint") }}</div>
+        </div>
+      </el-form-item>
+      <el-form-item v-if="!isSsh" :label="form.kind === 'token' ? t('credentials.token') : t('credentials.password')" :required="!editing">
         <el-input
           v-model="form.secret"
           type="password"
@@ -293,5 +345,17 @@ async function save(): Promise<void> {
 }
 .scope {
   margin-right: 4px;
+}
+.key :deep(textarea) {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px;
+}
+.public {
+  width: 100%;
+}
+.public code {
+  display: block;
+  word-break: break-all;
+  line-height: 1.5;
 }
 </style>

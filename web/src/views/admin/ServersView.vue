@@ -22,6 +22,8 @@ const form = reactive({
   name: "",
   provider: "gitlab" as GitServerInput["provider"],
   http_url: "",
+  ssh_url: "",
+  ssh_known_hosts: "", // empty when editing: keep the current ones
   zone_id: "",
   default_access: "hidden" as Access,
   ca_bundle: "", // empty when editing: keep the current one
@@ -60,6 +62,8 @@ function openForm(server: GitServer | null): void {
     name: server?.name ?? "",
     provider: server?.provider ?? "gitlab",
     http_url: server?.http_url ?? "",
+    ssh_url: server?.ssh_url ?? "",
+    ssh_known_hosts: "",
     zone_id: server?.zone_id ?? zones.value[0]?.id ?? "",
     default_access: server?.default_access ?? "hidden",
     ca_bundle: "",
@@ -75,14 +79,17 @@ async function save(): Promise<void> {
     name: form.name.trim(),
     provider: form.provider,
     http_url: form.http_url.trim() || null,
+    ssh_url: form.ssh_url.trim() || null,
     zone_id: form.zone_id,
     default_access: form.default_access,
   };
+  // Host keys go with the SSH address; blank keeps the saved ones (design §8.9).
+  if (form.ssh_known_hosts.trim()) body.ssh_known_hosts = form.ssh_known_hosts.trim();
   if (form.ca_bundle.trim()) body.ca_bundle = form.ca_bundle.trim();
   else if (form.editing && form.clear_ca) body.ca_bundle = null;
   try {
     if (form.editing) await admin.updateGitServer(form.editing.id, body);
-    else await admin.createGitServer({ ssh_url: null, ...body } as GitServerInput);
+    else await admin.createGitServer(body as GitServerInput);
     form.open = false;
     await load();
   } catch (exc) {
@@ -145,7 +152,18 @@ onMounted(load);
         <template #default="{ row }">{{ t(`enums.provider.${row.provider}`) }}</template>
       </el-table-column>
       <el-table-column :label="t('admin.servers.url')" min-width="240">
-        <template #default="{ row }"><span class="mono">{{ row.http_url ?? "" }}</span></template>
+        <template #default="{ row }">
+          <div v-if="row.http_url" class="mono">{{ row.http_url }}</div>
+          <div v-if="row.ssh_url" class="mono">
+            {{ row.ssh_url }}
+            <el-tooltip placement="top">
+              <template #content>
+                <div v-for="k in row.ssh_host_keys" :key="k">{{ k }}</div>
+              </template>
+              <el-tag size="small" type="info" class="keys">{{ t("admin.servers.hostKeyCount", { n: row.ssh_host_keys.length }) }}</el-tag>
+            </el-tooltip>
+          </div>
+        </template>
       </el-table-column>
       <el-table-column :label="t('admin.servers.zone')" width="140">
         <template #default="{ row }">{{ zoneNames[row.zone_id] ?? row.zone_id }}</template>
@@ -173,8 +191,23 @@ onMounted(load);
             <el-radio value="generic">{{ t("enums.provider.generic") }}</el-radio>
           </el-radio-group>
         </el-form-item>
-        <el-form-item :label="t('admin.servers.url')" required>
+        <el-form-item :label="t('admin.servers.url')">
           <el-input v-model="form.http_url" placeholder="https://gitlab.example.com" />
+        </el-form-item>
+        <el-form-item :label="t('admin.servers.sshUrl')">
+          <el-input v-model="form.ssh_url" placeholder="ssh://git@gitlab.example.com:22" />
+          <div class="help">{{ t("admin.servers.urlsHint") }}</div>
+        </el-form-item>
+        <el-form-item v-if="form.ssh_url.trim()" :label="t('admin.servers.hostKeys')" :required="!form.editing?.ssh_url">
+          <el-input
+            v-model="form.ssh_known_hosts"
+            type="textarea"
+            :rows="3"
+            class="mono"
+            :placeholder="form.editing?.ssh_url ? t('admin.servers.hostKeysKeep') : t('admin.servers.hostKeysHint')"
+          />
+          <div v-for="k in form.editing?.ssh_url ? form.editing.ssh_host_keys : []" :key="k" class="help mono">{{ k }}</div>
+          <div class="help">{{ t("admin.servers.hostKeysHelp") }}</div>
         </el-form-item>
         <el-form-item :label="t('admin.servers.zone')" required>
           <el-select v-model="form.zone_id">
@@ -202,7 +235,12 @@ onMounted(load);
       </el-form>
       <template #footer>
         <el-button @click="form.open = false">{{ t("app.cancel") }}</el-button>
-        <el-button type="primary" :loading="form.busy" :disabled="!form.name.trim() || !form.http_url.trim() || !form.zone_id" @click="save">
+        <el-button
+          type="primary"
+          :loading="form.busy"
+          :disabled="!form.name.trim() || (!form.http_url.trim() && !form.ssh_url.trim()) || !form.zone_id"
+          @click="save"
+        >
           {{ t("app.save") }}
         </el-button>
       </template>
@@ -259,6 +297,9 @@ onMounted(load);
 .help {
   color: var(--el-text-color-secondary);
   font-size: 12px;
+}
+.keys {
+  margin-left: 6px;
 }
 .add {
   margin-top: 16px;

@@ -50,7 +50,8 @@ describe("zh-CN messages", () => {
       "UNAUTHENTICATED", "INVALID_CREDENTIALS", "TOO_MANY_ATTEMPTS", "PASSWORD_CHANGE_REQUIRED",
       "FORBIDDEN", "NOT_FOUND", "VALIDATION_FAILED", "CSRF_FAILED", "ALREADY_EXISTS",
       "VERSION_CONFLICT", "PRECONDITION_REQUIRED", "RUN_FINISHED", "TOO_MANY_REQUESTS",
-      "NO_WORKER", "JOB_DISABLED",
+      "NO_WORKER", "JOB_DISABLED", "SSH_URL_INVALID", "SSH_KNOWN_HOSTS_INVALID",
+      "SSH_KEY_INVALID", "SSH_KEY_ENCRYPTED",
     ];
     const missing = codes.filter((c) => !(c in zhCN.errors));
     expect(missing).toEqual([]);
