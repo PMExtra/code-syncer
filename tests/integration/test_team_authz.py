@@ -16,6 +16,7 @@ from typing import Any
 import pytest
 from fastapi.routing import APIRoute
 
+from code_syncer.server.api import notify as notify_api
 from code_syncer.server.api import team as team_api
 from code_syncer.server.team_scope import Role
 from tests.integration.conftest import Api, Platform
@@ -24,6 +25,7 @@ TEAM = "gamma"
 OTHER = "beta"
 PREFIX = "/api/v1/teams/{team}"
 ROLES = ("viewer", "operator", "maintainer", "owner")
+HOOK = "https://hooks.example.invalid/x"  # never reached in a way that matters here
 
 
 def _member(p: Platform, username: str, team: str, role: str) -> Api:
@@ -89,6 +91,14 @@ class World:
             "rules": [{"source_pattern": "refs/heads/*"}],
             "remotes": [remote("s", "source", "a.git"), remote("d", "target", f"{name}.git")],
         }
+
+    def new_channel(self) -> str:
+        out = self.owner.post(
+            f"/api/v1/teams/{TEAM}/notify-channels",
+            {"name": f"ch-{next(self.counter)}", "kind": "webhook", "url": HOOK},
+            expect=201,
+        )
+        return str(out["id"])
 
     def new_job(self) -> str:
         out = self.owner.post(
@@ -235,6 +245,36 @@ MATRIX: dict[tuple[str, str], tuple[Role, Build]] = {
         Role.MAINTAINER,
         lambda w, t: Call("DELETE", w.path(PREFIX + "/credentials/{c}", t, c=w.new_credential())),
     ),
+    ("GET", "/notify-channels"): (
+        Role.VIEWER,
+        lambda w, t: Call("GET", w.path(PREFIX + "/notify-channels", t)),
+    ),
+    ("POST", "/notify-channels"): (
+        Role.MAINTAINER,
+        lambda w, t: Call(
+            "POST",
+            w.path(PREFIX + "/notify-channels", t),
+            {"name": f"new-{next(w.counter)}", "kind": "webhook", "url": HOOK},
+        ),
+    ),
+    ("PATCH", "/notify-channels/{channel_id}"): (
+        Role.MAINTAINER,
+        lambda w, t: Call(
+            "PATCH",
+            w.path(PREFIX + "/notify-channels/{c}", t, c=w.new_channel()),
+            {"enabled": False},
+        ),
+    ),
+    ("DELETE", "/notify-channels/{channel_id}"): (
+        Role.MAINTAINER,
+        lambda w, t: Call("DELETE", w.path(PREFIX + "/notify-channels/{c}", t, c=w.new_channel())),
+    ),
+    ("POST", "/notify-channels/{channel_id}/test"): (
+        Role.MAINTAINER,
+        lambda w, t: Call(
+            "POST", w.path(PREFIX + "/notify-channels/{c}/test", t, c=w.new_channel())
+        ),
+    ),
     ("GET", "/jobs"): (
         Role.VIEWER,
         lambda w, t: Call("GET", w.path(PREFIX + "/jobs", t)),
@@ -341,10 +381,12 @@ def _send(api: Api, call: Call) -> tuple[int, Any]:
 
 def test_every_team_route_is_in_the_matrix() -> None:
     """Design §5.2: an unregistered team endpoint fails here."""
-    assert team_api.router.prefix == PREFIX
+    routers = (team_api.router, notify_api.team_router)
+    assert all(r.prefix == PREFIX for r in routers)
     routes = {
         (method, route.path.removeprefix(PREFIX))
-        for route in team_api.router.routes
+        for router in routers
+        for route in router.routes
         if isinstance(route, APIRoute)
         for method in route.methods or ()
     }

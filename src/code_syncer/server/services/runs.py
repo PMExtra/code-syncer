@@ -47,6 +47,7 @@ from code_syncer.server.models import (
 )
 from code_syncer.server.run_logs import RunLogStore
 from code_syncer.server.security import constant_time_equals, generate_token, token_digest
+from code_syncer.server.services import notify_events
 from code_syncer.server.services import policy as policy_service
 
 if TYPE_CHECKING:
@@ -761,9 +762,8 @@ def complete(
     if job is None:
         return
     _mark_invalid_credentials(db, run, items, error, message, error_remote_id)
+    retrying = False
     if status is RunStatus.SUCCEEDED:
-        if job.health == "failing":
-            log.info("job %s recovered", job.id)  # recovery notification: M3
         job.health = "healthy"
         job.retry_attempt = 0
     elif status in (RunStatus.PARTIAL, RunStatus.FAILED):
@@ -780,6 +780,7 @@ def complete(
         if decision.streak_over:
             job.retry_attempt = 0
         if decision.retry and job.enabled and job.deleted_at is None:
+            retrying = True
             job.retry_attempt += 1
             trigger(
                 db,
@@ -789,6 +790,10 @@ def complete(
                 delay_seconds=decision.delay_seconds,
                 detail=f"retry {job.retry_attempt} after run {run.id}",
             )
+    # Failures are told once the retries give up (design §13.1).
+    notify_events.run_events(
+        db, run, job, items, status, error, message, settings, retrying=retrying
+    )
     db.flush()
 
 

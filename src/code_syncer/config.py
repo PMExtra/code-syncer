@@ -89,6 +89,13 @@ class RetentionSection(Section):
     log_max_mb: int = Field(default=10, ge=1, le=100)
 
 
+class NotificationsSection(Section):
+    """Quiet period and batching of notifications (REQ-NTF-03, design §13)."""
+
+    quiet_hours: int = Field(default=24, ge=1, le=168)
+    batch_seconds: int = Field(default=60, ge=0, le=600)
+
+
 class DatabaseSection(Section):
     url: str = ""
 
@@ -131,6 +138,7 @@ class Config(BaseSettings):
     database: DatabaseSection = DatabaseSection()
     server: ServerSection = ServerSection()
     retention: RetentionSection = RetentionSection()
+    notifications: NotificationsSection = NotificationsSection()
     worker: WorkerSection = WorkerSection()
 
     @classmethod

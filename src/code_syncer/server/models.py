@@ -486,3 +486,87 @@ class AuditLog(Base):
     before: Mapped[dict[str, Any] | None] = mapped_column(JSON)
     after: Mapped[dict[str, Any] | None] = mapped_column(JSON)
     created_at: Mapped[datetime] = _created()
+
+
+# ---- notifications (design §13, ADR-0021) ----------------------------------
+
+
+class NotifyChannel(Base):
+    """Where notifications go; ``team_id`` is None for a platform channel."""
+
+    __tablename__ = "notify_channels"
+    __table_args__ = (live_unique("uq_notify_channels_team_name", "team_id", "name"),)
+
+    id: Mapped[str] = _id()
+    team_id: Mapped[str | None] = mapped_column(ForeignKey("teams.id"), index=True)
+    name: Mapped[str] = mapped_column(String(100))
+    kind: Mapped[str] = mapped_column(String(20))
+    # {"url": ..., "secret": ...} as encrypted JSON: a URL may hold a key itself.
+    config_ciphertext: Mapped[bytes] = mapped_column(LargeBinary)
+    key_version: Mapped[int] = mapped_column(Integer)
+    url_hint: Mapped[str] = mapped_column(String(500))
+    has_secret: Mapped[bool] = mapped_column(Boolean, default=False)
+    enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    last_delivery_at: Mapped[datetime | None]
+    last_delivery_result: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[datetime] = _created()
+    deleted_at: Mapped[datetime | None]
+
+
+class NotifySubscription(Base):
+    __tablename__ = "notify_subscriptions"
+
+    id: Mapped[str] = _id()
+    channel_id: Mapped[str] = mapped_column(ForeignKey("notify_channels.id"), index=True)
+    job_id: Mapped[str | None] = mapped_column(ForeignKey("sync_jobs.id"))  # None: whole team
+    events: Mapped[list[Any]] = mapped_column(JSON)
+
+
+class NotifyState(Base):
+    """Quiet-period state of a fault per subject and event (design §13.2)."""
+
+    __tablename__ = "notify_states"
+    __table_args__ = (
+        UniqueConstraint("subject_type", "subject_id", "event", name="uq_notify_states_subject"),
+    )
+
+    id: Mapped[str] = _id()
+    subject_type: Mapped[str] = mapped_column(String(20))
+    subject_id: Mapped[str] = mapped_column(String(32))
+    event: Mapped[str] = mapped_column(String(40))
+    fingerprint: Mapped[str] = mapped_column(String(64))
+    # What the fingerprint was made of, e.g. the failed refs (design §13.1, §13.2).
+    detail: Mapped[dict[str, Any] | None] = mapped_column(JSON)
+    last_sent_at: Mapped[datetime]
+    suppressed_count: Mapped[int] = mapped_column(Integer, default=0)
+
+
+class NotifyOutbox(Base):
+    """One notification for one channel, waiting to be sent (design §13.4)."""
+
+    __tablename__ = "notify_outbox"
+    __table_args__ = (
+        Index("ix_notify_outbox_pending", "status", "channel_id", "created_at"),
+        Index("ix_notify_outbox_done", "status", "created_at"),
+    )
+
+    id: Mapped[str] = _id()
+    channel_id: Mapped[str] = mapped_column(ForeignKey("notify_channels.id"))
+    event: Mapped[str] = mapped_column(String(40))
+    payload: Mapped[dict[str, Any]] = mapped_column(JSON)
+    status: Mapped[str] = mapped_column(String(10), default="pending")  # sent, dropped
+    attempts: Mapped[int] = mapped_column(Integer, default=0)
+    next_attempt_at: Mapped[datetime | None]
+    created_at: Mapped[datetime] = _created()
+    sent_at: Mapped[datetime | None]
+    last_error: Mapped[str | None] = mapped_column(Text)
+
+
+class PlatformSetting(Base):
+    """Platform-wide settings kept by platform admins, e.g. the notify allowlist."""
+
+    __tablename__ = "platform_settings"
+
+    key: Mapped[str] = mapped_column(String(60), primary_key=True)
+    value: Mapped[Any] = mapped_column(JSON)
+    updated_at: Mapped[datetime] = mapped_column(default=utcnow, onupdate=utcnow)

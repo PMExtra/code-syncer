@@ -555,3 +555,65 @@ class ChangeOut(RefResultOut):
     run_id: str
     job_id: str
     finished_at: datetime | None
+
+
+# ---- notifications (design §13, ADR-0021) ---------------------------------
+
+ChannelKind = Literal["webhook", "wecom", "dingtalk", "feishu"]
+TeamEvent = Literal["run_failed", "run_recovered", "ref_force_updated", "ref_deleted"]
+
+
+class SubscriptionIn(BaseModel):
+    job_id: str | None = None  # None: every job of the team
+    events: list[TeamEvent] = Field(min_length=1)
+
+
+class SubscriptionOut(BaseModel):
+    job_id: str | None
+    job_name: str | None = None
+    job_deleted: bool = False
+    events: list[str]
+
+
+class NotifyChannelIn(BaseModel):
+    name: str = Name
+    kind: ChannelKind
+    url: str = Field(min_length=1, max_length=2000)
+    secret: str | None = Field(default=None, min_length=1, max_length=200)
+    enabled: bool = True
+    subscriptions: list[SubscriptionIn] = Field(default_factory=list, max_length=100)
+
+
+class NotifyChannelUpdate(BaseModel):
+    name: str | None = Field(default=None, min_length=1, max_length=100)
+    url: str | None = Field(default=None, min_length=1, max_length=2000)
+    secret: str | None = Field(default=None, min_length=1, max_length=200)
+    clear_secret: bool = False
+    enabled: bool | None = None
+    subscriptions: list[SubscriptionIn] | None = Field(default=None, max_length=100)
+
+
+class NotifyChannelOut(BaseModel):
+    """Never carries the URL or the secret: only a hint (design §13.3)."""
+
+    id: str
+    name: str
+    kind: str
+    url_hint: str
+    has_secret: bool
+    enabled: bool
+    last_delivery_at: datetime | None
+    last_delivery_result: str | None
+    created_at: datetime
+    subscriptions: list[SubscriptionOut]
+
+
+class NotifyTestOut(BaseModel):
+    ok: bool
+    error: str = ""
+
+
+class NotifySettings(BaseModel):
+    """Hosts notification URLs may point to; empty means any (ADR-0021)."""
+
+    allowed_hosts: list[str] = Field(default_factory=list, max_length=200)

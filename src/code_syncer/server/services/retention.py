@@ -23,6 +23,7 @@ from code_syncer.server.config import Settings
 from code_syncer.server.models import (
     AuditLog,
     JobConfigRevision,
+    NotifyOutbox,
     RefResult,
     RefState,
     Run,
@@ -35,6 +36,7 @@ from code_syncer.server.run_logs import RunLogStore
 log = logging.getLogger(__name__)
 
 BATCH = 1000
+OUTBOX_KEPT = timedelta(days=7)  # sent or dropped notifications (design §14.3)
 
 
 @dataclass
@@ -88,6 +90,7 @@ def run_cleanup(
         ("run logs", partial(_drop_logs, db, logs, now - timedelta(days=policy.log_days))),
         ("audit logs", partial(_delete_audit, db, audit)),
         ("config revisions", partial(_delete_revisions, db, audit)),
+        ("notifications", partial(_delete_notifications, db, now - OUTBOX_KEPT)),
     ]
 
     for what, step in steps:
@@ -169,6 +172,20 @@ def _delete_audit(db: Session, before: datetime) -> int:
     ids = list(db.scalars(select(AuditLog.id).where(AuditLog.created_at < before).limit(BATCH)))
     if ids:
         db.execute(delete(AuditLog).where(AuditLog.id.in_(ids)))
+        db.commit()
+    return len(ids)
+
+
+def _delete_notifications(db: Session, before: datetime) -> int:
+    ids = list(
+        db.scalars(
+            select(NotifyOutbox.id)
+            .where(NotifyOutbox.status.in_(("sent", "dropped")), NotifyOutbox.created_at < before)
+            .limit(BATCH)
+        )
+    )
+    if ids:
+        db.execute(delete(NotifyOutbox).where(NotifyOutbox.id.in_(ids)))
         db.commit()
     return len(ids)
 

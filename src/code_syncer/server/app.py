@@ -11,7 +11,7 @@ from fastapi import FastAPI, Request, Response
 
 from code_syncer import __version__
 from code_syncer.server import migrate, spa
-from code_syncer.server.api import admin, auth, hooks, team, worker
+from code_syncer.server.api import admin, auth, hooks, notify, team, worker
 from code_syncer.server.background import BackgroundLoop
 from code_syncer.server.config import Settings
 from code_syncer.server.db import make_engine, make_sessionmaker
@@ -19,6 +19,7 @@ from code_syncer.server.errors import install_error_handlers
 from code_syncer.server.net import CanonicalRedirectMiddleware, ProxyHeadersMiddleware
 from code_syncer.server.run_logs import RunLogStore
 from code_syncer.server.security import Vault
+from code_syncer.server.services.notify_delivery import Notifier
 
 
 def create_app(
@@ -30,15 +31,19 @@ def create_app(
         migrate.upgrade(engine)
     factory = make_sessionmaker(engine)
     loop = BackgroundLoop(factory, settings)
+    vault = Vault({settings.key_version: settings.master_key}, settings.key_version)
+    notifier = Notifier(factory, vault, settings)
 
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
         if settings.run_background:
             loop.start()
+            notifier.start()
         try:
             yield
         finally:
             if settings.run_background:
+                notifier.stop()
                 loop.stop()
             engine.dispose()
 
@@ -46,7 +51,7 @@ def create_app(
     app.state.settings = settings
     app.state.engine = engine
     app.state.sessionmaker = factory
-    app.state.vault = Vault({settings.key_version: settings.master_key}, settings.key_version)
+    app.state.vault = vault
     app.state.run_logs = RunLogStore(settings.log_dir, settings.log_max_bytes)
     app.state.background = loop
 
@@ -72,7 +77,8 @@ def create_app(
     app.add_middleware(ProxyHeadersMiddleware, trusted=settings.trusted_proxies)
 
     install_error_handlers(app)
-    for router in (auth.router, admin.router, team.router, worker.router, hooks.router):
+    routers = (auth.router, admin.router, team.router, notify.team_router, notify.admin_router)
+    for router in (*routers, worker.router, hooks.router):
         app.include_router(router)
     spa.install(app, static_dir)  # last: its catch-all route must not shadow the API
     return app
