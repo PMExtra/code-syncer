@@ -6,7 +6,7 @@ import { useI18n } from "vue-i18n";
 import { api } from "@/api/endpoints";
 import type { ChannelKind, Job, NotifyChannel, NotifyChannelUpdate, SubscriptionInput, TeamEvent } from "@/api/types";
 import { errorText } from "@/i18n";
-import { CHANNEL_KINDS, SIGNED_KINDS, TEAM_EVENTS } from "@/notify";
+import { CHANNEL_KINDS, eventsFor, SIGNED_KINDS } from "@/notify";
 
 // Create a notification channel, or change one (REQ-NTF-01, design §13.3).
 const props = defineProps<{ team: string; jobs: Job[]; channel: NotifyChannel | null }>();
@@ -63,8 +63,15 @@ const signed = computed(() => SIGNED_KINDS.includes(form.kind));
 // A deleted job cannot be subscribed again: such rows go when saved.
 const kept = computed(() => form.rows.filter((r) => !r.job_deleted));
 const hasDeleted = computed(() => form.rows.some((r) => r.job_deleted));
-const incomplete = computed(() => form.rows.some((r) => !r.job_deleted && r.events.length === 0));
-const subscriptions = computed<SubscriptionInput[]>(() => kept.value.map((r) => ({ job_id: r.job_id === ALL ? null : r.job_id, events: r.events })));
+const incomplete = computed(() =>
+  form.rows.some((r) => !r.job_deleted && !r.events.some((e) => eventsFor(r.job_id === ALL).includes(e))),
+);
+const subscriptions = computed<SubscriptionInput[]>(() => kept.value.map((r) => ({
+    job_id: r.job_id === ALL ? null : r.job_id,
+    // Credential events have no job: a row moved off the whole team drops them.
+    events: r.events.filter((e) => eventsFor(r.job_id === ALL).includes(e)),
+  })),
+);
 const canSave = computed(
   () => form.name.trim() !== "" && (editing || form.url.trim() !== "") && !incomplete.value && !saving.value,
 );
@@ -182,12 +189,13 @@ async function save(): Promise<void> {
               <el-tag size="small" type="info">{{ t("notify.jobDeleted") }}</el-tag>
             </span>
             <el-checkbox-group v-model="row.events" :disabled="row.job_deleted">
-              <el-checkbox v-for="e in TEAM_EVENTS" :key="e" :value="e">{{ t(`enums.teamEvent.${e}`) }}</el-checkbox>
+              <el-checkbox v-for="e in eventsFor(row.job_id === ALL)" :key="e" :value="e">{{ t(`enums.teamEvent.${e}`) }}</el-checkbox>
             </el-checkbox-group>
             <el-button text type="danger" size="small" @click="form.rows.splice(i, 1)">{{ t("app.delete") }}</el-button>
           </div>
           <el-button size="small" :disabled="form.rows.length > jobs.length" @click="addRow">{{ t("notify.addSubscription") }}</el-button>
           <div v-if="incomplete" class="bad">{{ t("notify.needEvents") }}</div>
+          <div class="help">{{ t("notify.teamOnlyEvents") }}</div>
           <div v-if="hasDeleted" class="help">{{ t("notify.deletedJobsGo") }}</div>
           <div v-if="form.rows.length === 0" class="help">{{ t("notify.noSubscriptions") }}</div>
         </div>

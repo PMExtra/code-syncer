@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { parseHosts, SIGNED_KINDS } from "./notify";
+import { CREDENTIAL_EVENTS, eventsFor, parseHosts, SIGNED_KINDS } from "./notify";
 
 describe("notify (ADR-0021)", () => {
   it("parses the allowed hosts, one per line or comma separated", () => {
@@ -14,5 +14,11 @@ describe("notify (ADR-0021)", () => {
 
   it("does not sign WeCom messages, whose key is in the URL (REQ-NTF-01)", () => {
     expect(SIGNED_KINDS).not.toContain("wecom");
+  });
+
+  it("offers credential events to team-wide subscriptions only (design §13.3)", () => {
+    expect(eventsFor(true)).toEqual(expect.arrayContaining(CREDENTIAL_EVENTS));
+    expect(eventsFor(false).some((e) => CREDENTIAL_EVENTS.includes(e))).toBe(false);
+    expect(eventsFor(false)).toContain("run_failed");
   });
 });

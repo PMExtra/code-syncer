@@ -12,7 +12,15 @@ import {
   inspectionUndescribed,
   useInspection,
 } from "@/composables/inspection";
-import { API_SCOPE, apiCapable, expiryFromDate, MIN_SECRET_BYTES, secretTooShort, suggestedScopes } from "@/credentials";
+import {
+  API_SCOPE,
+  apiCapable,
+  DEFAULT_REMINDER_DAYS,
+  expiryFromDate,
+  MIN_SECRET_BYTES,
+  secretTooShort,
+  suggestedScopes,
+} from "@/credentials";
 import { utcDate } from "@/format";
 import { errorText } from "@/i18n";
 
@@ -30,8 +38,10 @@ const form = reactive({
   secret: "",
   // API integration: off unless chosen (ADR-0020).
   api: props.credential?.api_enabled ?? false,
-  // A date the user gives for credentials without API integration (REQ-SRV-06).
+  // Without API integration the user gives the expiry, for a reminder (UX-CRED-11).
+  remind: props.credential?.expiry_reminder_enabled ?? false,
   expires: props.credential?.expires_at ? props.credential.expires_at.slice(0, 10) : "",
+  days: props.credential?.reminder_days ?? DEFAULT_REMINDER_DAYS,
 });
 const touched = ref(false);
 const saving = ref(false);
@@ -66,6 +76,7 @@ const canSave = computed(
     form.git_server_id !== "" &&
     (form.kind !== "basic" || form.username.trim() !== "") &&
     !tooShort.value &&
+    (useApi.value || !form.remind || form.expires !== "") &&
     (!inspect.value || (passed.value && !lacksScope.value)),
 );
 
@@ -107,8 +118,10 @@ async function save(): Promise<void> {
   if (!canSave.value) return;
   saving.value = true;
   error.value = "";
-  // With API integration the expiry comes from the platform (design §11.1).
-  const expires = useApi.value ? undefined : expiryFromDate(form.expires || null);
+  // With API integration the expiry comes from the platform (design §11.1); without,
+  // it is kept only for a reminder (design §11.2).
+  const remind = useApi.value ? undefined : form.remind;
+  const expires = useApi.value ? undefined : form.remind ? expiryFromDate(form.expires) : null;
   const proof = inspect.value ? result.value?.id : undefined;
   try {
     let saved: Credential;
@@ -118,7 +131,9 @@ async function save(): Promise<void> {
       // Sent only as the user's choice, from a switch they could see.
       if (canApi.value && form.api !== props.credential.api_enabled) body.api_enabled = form.api;
       if (proof) body.inspection_id = proof;
-      if (expires !== undefined) body.expires_at = expires;
+      if (remind !== undefined) body.expiry_reminder_enabled = remind;
+      if (remind) body.expires_at = expires;
+      if (form.days !== props.credential.reminder_days) body.reminder_days = form.days;
       saved = await api.updateCredential(props.team, props.credential.id, body);
     } else {
       saved = await api.createCredential(props.team, {
@@ -128,6 +143,9 @@ async function save(): Promise<void> {
         username: form.username,
         secret: form.secret,
         expires_at: expires ?? null,
+        // With API integration the reminder follows the switch: not the user's to send.
+        ...(remind !== undefined ? { expiry_reminder_enabled: remind } : {}),
+        reminder_days: form.days,
         api_enabled: useApi.value,
         ...(proof ? { inspection_id: proof } : {}),
       });
@@ -213,12 +231,22 @@ async function save(): Promise<void> {
         </div>
       </el-form-item>
 
-      <el-form-item v-if="!useApi" :label="t('credentials.expires')">
-        <el-date-picker v-model="form.expires" type="date" value-format="YYYY-MM-DD" clearable />
-        <div class="help">{{ t("credentials.expiresHint") }}</div>
+      <!-- UX-CRED-11: without an inspection, a reminder of a date the user gives -->
+      <el-form-item v-if="!useApi" :label="t('credentials.reminder')">
+        <el-switch v-model="form.remind" />
+        <div class="help">{{ t("credentials.reminderHint") }}</div>
       </el-form-item>
-      <el-form-item v-else-if="!inspect && credential?.expires_at" :label="t('credentials.expires')">
+      <el-form-item v-if="!useApi && form.remind" :label="t('credentials.expires')" required>
+        <el-date-picker v-model="form.expires" type="date" value-format="YYYY-MM-DD" />
+        <div v-if="touched && !form.expires" class="bad">{{ t("credentials.needExpiry") }}</div>
+      </el-form-item>
+      <el-form-item v-else-if="useApi && !inspect && credential?.expires_at" :label="t('credentials.expires')">
         {{ utcDate(credential.expires_at) }}
+      </el-form-item>
+      <el-form-item v-if="useApi || form.remind" :label="t('credentials.reminderDays')">
+        <el-input-number v-model="form.days" :min="1" :max="90" :step="1" step-strictly />
+        <span class="unit">{{ t("credentials.reminderDaysUnit") }}</span>
+        <div class="help">{{ useApi ? t("credentials.reminderApiHint") : t("credentials.reminderDaysHint") }}</div>
       </el-form-item>
 
       <el-alert v-if="error" :title="error" type="error" :closable="false" show-icon />
@@ -233,6 +261,9 @@ async function save(): Promise<void> {
 <style scoped>
 .wide {
   width: 100%;
+}
+.unit {
+  margin-left: 8px;
 }
 .help {
   width: 100%;

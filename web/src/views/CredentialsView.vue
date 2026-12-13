@@ -122,7 +122,12 @@ onMounted(load);
         </template>
       </el-table-column>
       <el-table-column :label="t('credentials.expires')" width="170">
-        <template #default="{ row }">{{ row.expires_at ? utcDate(row.expires_at) : t("credentials.noExpiry") }}</template>
+        <template #default="{ row }">
+          <span>{{ row.expires_at ? utcDate(row.expires_at) : t("credentials.noExpiry") }}</span>
+          <el-tag v-if="row.expiry_reminder_enabled && row.expires_at" size="small" type="info" class="tag">
+            {{ t("credentials.reminderOn") }}
+          </el-tag>
+        </template>
       </el-table-column>
       <el-table-column :label="t('credentials.lastChecked')" width="170">
         <template #default="{ row }">{{ row.last_checked_at ? dateTime(row.last_checked_at) : t("app.never") }}</template>

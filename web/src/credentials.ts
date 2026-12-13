@@ -33,6 +33,9 @@ export function serverUsable(server: TeamGitServer): boolean {
   return server.access === "read" || server.access === "write";
 }
 
+// Days before the expiry a reminder goes out (design §11.2).
+export const DEFAULT_REMINDER_DAYS = 15;
+
 /** GitLab tokens stop working at the start of their expiry date in UTC, as the Server reads it. */
 export function expiryFromDate(date: string | null): string | null {
   return date ? `${date}T00:00:00Z` : null;

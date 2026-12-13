@@ -323,7 +323,9 @@
       "run_failed": "运行失败",
       "run_recovered": "恢复成功",
       "ref_force_updated": "强制更新",
-      "ref_deleted": "引用删除"
+      "ref_deleted": "引用删除",
+      "credential_invalid": "凭据失效",
+      "credential_expiring": "凭据即将到期"
     }
   },
   "errors": {
@@ -475,7 +477,6 @@
     "scopes": "权限",
     "mustInspect": "启用 API 集成需要先检测，检测通过才能保存",
     "undescribed": "平台拒绝提供此 Token 的信息：Token 没有 api 权限。请换用具有 api 权限的 Token，或关闭 API 集成后直接保存。",
-    "expiresHint": "如果凭据有期限，可填写到期日期",
     "saved": "凭据已保存",
     "deleted": "凭据已删除",
     "deleteConfirm": "删除凭据“{name}”？",
@@ -489,7 +490,15 @@
     "testOk": "凭据可用",
     "testStart": "开始检测",
     "needsApiScope": "Token 没有 api 权限，不能启用 API 集成。请换用具有 api 权限的 Token，或关闭 API 集成后直接保存。",
-    "testRepoApi": "可选：同时测试对这个仓库的连接。已启用 API 集成，将通过平台 API 检测 Token"
+    "testRepoApi": "可选：同时测试对这个仓库的连接。已启用 API 集成，将通过平台 API 检测 Token",
+    "reminder": "到期提醒",
+    "reminderHint": "如果凭据有期限，可设置到期提醒",
+    "needExpiry": "请填写到期日期",
+    "reminderDays": "提醒阈值",
+    "reminderDaysUnit": "天",
+    "reminderDaysHint": "距到期不足这些天时，通知订阅了“凭据即将到期”的渠道。",
+    "reminderApiHint": "到期时间取自检测结果；距到期不足这些天时，通知订阅了“凭据即将到期”的渠道。",
+    "reminderOn": "提醒"
   },
   "members": {
     "title": "成员",
@@ -680,6 +689,7 @@
     "saved": "已保存",
     "deleted": "已删除",
     "deleteConfirm": "删除通知渠道“{name}”？尚未投递的通知将被丢弃。",
-    "subscriptionLine": "{job}：{events}"
+    "subscriptionLine": "{job}：{events}",
+    "teamOnlyEvents": "凭据事件只能在“全部任务”的订阅中选择。"
   }
 }

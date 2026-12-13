@@ -160,6 +160,8 @@ export interface Credential {
   last_checked_at: string | null;
   last_error: string | null;
   expires_at: string | null;
+  expiry_reminder_enabled: boolean;
+  reminder_days: number;
   created_at: string;
   usable: boolean;
 }
@@ -174,6 +176,9 @@ export interface CredentialInput {
   // Turning API integration on needs an inspection of the token (ADR-0020).
   api_enabled?: boolean;
   inspection_id?: string;
+  // A reminder of the expiry; without API integration it needs one (design §11.2).
+  expiry_reminder_enabled?: boolean;
+  reminder_days?: number;
 }
 
 export type CredentialUpdate = Partial<Omit<CredentialInput, "git_server_id" | "kind" | "expires_at">> & {
@@ -297,7 +302,13 @@ export interface AuditLog {
 
 // Notifications (REQ-NTF-01, design §13).
 export type ChannelKind = "webhook" | "wecom" | "dingtalk" | "feishu";
-export type TeamEvent = "run_failed" | "run_recovered" | "ref_force_updated" | "ref_deleted";
+export type TeamEvent =
+  | "run_failed"
+  | "run_recovered"
+  | "ref_force_updated"
+  | "ref_deleted"
+  | "credential_invalid"
+  | "credential_expiring";
 
 export interface SubscriptionInput {
   job_id: string | null; // null: every job of the team
