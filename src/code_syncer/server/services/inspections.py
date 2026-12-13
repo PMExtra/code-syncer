@@ -30,7 +30,7 @@ from code_syncer.core.providers import api_capable, full_api_scope, secret_diges
 from code_syncer.server.errors import ApiError, unprocessable
 from code_syncer.server.models import Credential, GitServer, Worker, new_id, utcnow
 from code_syncer.server.security import constant_time_equals, generate_token
-from code_syncer.server.services import platform, policy
+from code_syncer.server.services import credential_events, platform, policy
 from code_syncer.server.services import runs as run_service
 from code_syncer.server.services.jobs import (
     SUPPORTED_CREDENTIAL_KINDS,
@@ -39,6 +39,7 @@ from code_syncer.server.services.jobs import (
 )
 
 if TYPE_CHECKING:
+    from code_syncer.server.config import Settings
     from code_syncer.server.schemas import InspectionIn
     from code_syncer.server.security import Vault
     from code_syncer.server.team_scope import TeamContext
@@ -325,14 +326,16 @@ def succeeded(report: CredentialTaskReport) -> bool:
     return report.error_code is None and (report.token is None or report.token.active)
 
 
-def report(db: Session, task_id: str, body: CredentialTaskReport) -> tuple[Task, bool]:
+def report(
+    db: Session, task_id: str, body: CredentialTaskReport, settings: Settings
+) -> tuple[Task, bool]:
     """Take the report and write it onto a tested credential; the caller commits, then
     calls ``complete`` so that readers never see an outcome that was not stored."""
     task = store.finish(task_id, body.lease_token)
     if task is None:
         raise ApiError(409, "LEASE_INVALID", "credential task is not running; drop it")
     try:
-        updated = task.credential_id is not None and _record(db, task, body)
+        updated = task.credential_id is not None and _record(db, task, body, settings)
     except Exception:
         complete(task, body, updated=False)
         raise
@@ -345,7 +348,7 @@ def complete(task: Task, body: CredentialTaskReport, *, updated: bool) -> None:
     task.status = "succeeded" if succeeded(body) else "failed"
 
 
-def _record(db: Session, task: Task, body: CredentialTaskReport) -> bool:
+def _record(db: Session, task: Task, body: CredentialTaskReport, settings: Settings) -> bool:
     """Write the outcome onto the tested credential unless it changed meanwhile."""
     assert task.credential_id is not None  # noqa: S101
     # Locked: a save bumping the version cannot slip in between check and write.
@@ -364,6 +367,7 @@ def _record(db: Session, task: Task, body: CredentialTaskReport) -> bool:
     if rejected:
         cred.status = "invalid"
         cred.last_error = body.error_message or "token is not active"
+        credential_events.invalid(db, cred, settings)
     elif succeeded(body) or body.connected:
         # Listing a repository proves the credential works for git, even when the
         # platform would not describe the token (e.g. a read_repository-only token).
@@ -371,6 +375,7 @@ def _record(db: Session, task: Task, body: CredentialTaskReport) -> bool:
             forget_source_state(db, cred.id)  # what it failed on can now be synced
         cred.status = "valid"
         cred.last_error = body.error_message or None
+        credential_events.cleared(db, cred.id, credential_events.INVALID)
         if body.token is not None and cred.api_enabled:
             # Only a credential using the API takes its expiry from it (ADR-0020).
             cred.expires_at = token_expiry(body.token)

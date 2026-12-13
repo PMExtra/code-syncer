@@ -279,6 +279,9 @@ class CredentialIn(BaseModel):
     # Turning API integration on needs an inspection of this token (ADR-0020).
     api_enabled: bool = False
     inspection_id: str | None = None
+    # Without API integration the user gives the expiry for a reminder (design §11.2).
+    expiry_reminder_enabled: bool = False
+    reminder_days: int = Field(default=15, ge=1, le=90)
 
 
 class CredentialUpdate(BaseModel):
@@ -288,6 +291,8 @@ class CredentialUpdate(BaseModel):
     expires_at: AwareDatetime | None = None
     api_enabled: bool | None = None
     inspection_id: str | None = None
+    expiry_reminder_enabled: bool | None = None
+    reminder_days: int | None = Field(default=None, ge=1, le=90)
 
 
 class CredentialOut(OrmModel):
@@ -303,6 +308,8 @@ class CredentialOut(OrmModel):
     last_checked_at: datetime | None
     last_error: str | None
     expires_at: datetime | None
+    expiry_reminder_enabled: bool
+    reminder_days: int
     created_at: datetime
     # False while the team's access to the server is below read (ADR-0019).
     usable: bool = True
@@ -560,7 +567,14 @@ class ChangeOut(RefResultOut):
 # ---- notifications (design §13, ADR-0021) ---------------------------------
 
 ChannelKind = Literal["webhook", "wecom", "dingtalk", "feishu"]
-TeamEvent = Literal["run_failed", "run_recovered", "ref_force_updated", "ref_deleted"]
+TeamEvent = Literal[
+    "run_failed",
+    "run_recovered",
+    "ref_force_updated",
+    "ref_deleted",
+    "credential_invalid",
+    "credential_expiring",
+]
 
 
 class SubscriptionIn(BaseModel):

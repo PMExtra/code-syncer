@@ -31,6 +31,7 @@ from code_syncer.server.models import (
     utcnow,
 )
 from code_syncer.server.security import constant_time_equals, generate_token, token_digest
+from code_syncer.server.services import credential_events
 from code_syncer.server.services import runs as run_service
 
 if TYPE_CHECKING:
@@ -219,7 +220,7 @@ def _record_error(db: Session, item: _Due, code: ErrorCode, message: str) -> Non
         db.rollback()
 
 
-def report_probe(db: Session, job_id: str, report: ProbeReport) -> bool:
+def report_probe(db: Session, job_id: str, report: ProbeReport, settings: Settings) -> bool:
     """Record a probe's outcome; a changed fingerprint queues a ``poll`` run."""
     now = utcnow()
     # Lock the job while the lease is checked, as leased_run() does for runs.
@@ -252,7 +253,7 @@ def report_probe(db: Session, job_id: str, report: ProbeReport) -> bool:
         job.probe_error_message = message
         if code is ErrorCode.AUTH_FAILED:
             _invalidate_source_credential(
-                db, job, report.revision, job.probe_credential_version, message
+                db, job, report.revision, job.probe_credential_version, message, settings
             )
         return False
     job.probe_error_code = None
@@ -267,7 +268,12 @@ def report_probe(db: Session, job_id: str, report: ProbeReport) -> bool:
 
 
 def _invalidate_source_credential(
-    db: Session, job: SyncJob, revision: int, version: int | None, message: str
+    db: Session,
+    job: SyncJob,
+    revision: int,
+    version: int | None,
+    message: str,
+    settings: Settings,
 ) -> None:
     """AUTH_FAILED marks the probed source's credential invalid (design §8.8)."""
     snapshot = db.scalar(
@@ -284,6 +290,7 @@ def _invalidate_source_credential(
                 cred.status = "invalid"
                 cred.last_checked_at = utcnow()
                 cred.last_error = message
+                credential_events.invalid(db, cred, settings)
 
 
 def schedule_reconciles(db: Session, limit: int = RECONCILE_BATCH) -> int:

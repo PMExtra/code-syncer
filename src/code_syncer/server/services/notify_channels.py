@@ -25,8 +25,17 @@ if TYPE_CHECKING:
 KINDS = ("webhook", "wecom", "dingtalk", "feishu")
 # Kinds that sign with a secret of their own; WeCom keeps its key in the URL.
 SIGNED_KINDS = frozenset({"webhook", "dingtalk", "feishu"})
-# Team events of design §13.1; credential and platform events join in later slices.
-TEAM_EVENTS = ("run_failed", "run_recovered", "ref_force_updated", "ref_deleted")
+# Team events of design §13.1; platform events join in a later slice.
+TEAM_EVENTS = (
+    "run_failed",
+    "run_recovered",
+    "ref_force_updated",
+    "ref_deleted",
+    "credential_invalid",
+    "credential_expiring",
+)
+# Events of no job: team-wide subscriptions only (design §13.3).
+CREDENTIAL_EVENTS = frozenset({"credential_invalid", "credential_expiring"})
 ALLOWED_HOSTS_KEY = "notify.allowed_hosts"
 
 

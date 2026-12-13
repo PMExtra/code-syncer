@@ -449,7 +449,11 @@ def update_git_server(
             db.scalars(
                 update(Credential)
                 .where(Credential.git_server_id == server.id, Credential.api_enabled.is_(True))
-                .values(api_enabled=False)
+                # The reminder stays only with an expiry to remind of (design §11.2).
+                .values(
+                    api_enabled=False,
+                    expiry_reminder_enabled=Credential.expires_at.is_not(None),
+                )
                 .returning(Credential.id)
             )
         )

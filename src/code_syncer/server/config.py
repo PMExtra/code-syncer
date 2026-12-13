@@ -67,6 +67,7 @@ class Settings:
     # Notifications (design §13).
     notifications: NotificationsSection = field(default_factory=NotificationsSection)
     notify_interval_seconds: float = 5.0
+    expiry_check_interval_seconds: float = 3600.0  # credential reminders (design §11.2)
 
     @property
     def log_max_bytes(self) -> int:

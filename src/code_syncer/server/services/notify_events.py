@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, Any
 
 from sqlalchemy import delete, or_, select
 from sqlalchemy.orm import Session
+from sqlalchemy.sql import ColumnElement
 
 from code_syncer.core.errors import ErrorCode
 from code_syncer.core.outcome import RunStatus
@@ -42,6 +43,8 @@ TITLES = {
     "run_recovered": "同步已恢复",
     "ref_force_updated": "发生强制覆盖",
     "ref_deleted": "发生 ref 删除",
+    "credential_invalid": "凭据失效",
+    "credential_expiring": "凭据即将到期",
 }
 
 
@@ -94,7 +97,13 @@ def run_events(
                         NotifyState.subject_type == JOB, NotifyState.subject_id == job.id
                     )
                 )
-                _enqueue(db, job, "run_recovered", {**base, "lines": ["作业已恢复正常同步。"]})
+                enqueue(
+                    db,
+                    job.team_id,
+                    job.id,
+                    "run_recovered",
+                    {**base, "lines": ["作业已恢复正常同步。"]},
+                )
             elif failing:
                 held_back = fault.judge(now, timedelta(hours=settings.notifications.quiet_hours))
                 fault.save()
@@ -112,7 +121,7 @@ def run_events(
             if i.status is ItemStatus.SUCCESS and i.action is action
         ]
         if refs:
-            _enqueue(db, job, event, {**base, "lines": _listed(sorted(refs))})
+            enqueue(db, job.team_id, job.id, event, {**base, "lines": _listed(sorted(refs))})
 
 
 def _state(db: Session, job_id: str, event: str) -> NotifyState | None:
@@ -245,19 +254,30 @@ def _told_failure(
     lines += _listed([f"{remote}：{ref}（{code}）" for _, remote, ref, code in failed])
     if held_back:
         lines.append(f"上次通知后又发生 {held_back} 次相同的失败。")
-    _enqueue(db, job, "run_failed", {**base, "lines": lines, "suppressed": held_back})
+    enqueue(
+        db, job.team_id, job.id, "run_failed", {**base, "lines": lines, "suppressed": held_back}
+    )
 
 
-def _enqueue(db: Session, job: SyncJob, event: str, payload: dict[str, Any]) -> int:
-    """One outbox row per enabled team channel subscribed to the event for this job."""
+def enqueue(
+    db: Session, team_id: str, job_id: str | None, event: str, payload: dict[str, Any]
+) -> int:
+    """One outbox row per enabled team channel subscribed to the event.
+
+    ``job_id`` None: an event of no job (e.g. of a credential), for team-wide
+    subscriptions only (design §13.3).
+    """
+    matches: ColumnElement[bool] = NotifySubscription.job_id.is_(None)
+    if job_id is not None:
+        matches = or_(NotifySubscription.job_id.is_(None), NotifySubscription.job_id == job_id)
     rows = db.execute(
         select(NotifyChannel.id, NotifySubscription.events)
         .join(NotifySubscription, NotifySubscription.channel_id == NotifyChannel.id)
         .where(
-            NotifyChannel.team_id == job.team_id,
+            NotifyChannel.team_id == team_id,
             NotifyChannel.enabled.is_(True),
             NotifyChannel.deleted_at.is_(None),
-            or_(NotifySubscription.job_id.is_(None), NotifySubscription.job_id == job.id),
+            matches,
         )
     ).all()
     channels = sorted({r.id for r in rows if event in (r.events or [])})
@@ -285,7 +305,8 @@ def _base(db: Session, run: Run, job: SyncJob, settings: Settings, now: datetime
 
 
 def title(payload: dict[str, Any]) -> str:
-    return f"{TITLES.get(payload['event'], payload['event'])}：{payload.get('job', '')}"
+    subject = payload.get("job") or payload.get("credential") or ""
+    return f"{TITLES.get(payload['event'], payload['event'])}：{subject}"
 
 
 def _remote_names(db: Session, job_id: str) -> dict[str, str]:

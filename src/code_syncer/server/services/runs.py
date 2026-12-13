@@ -47,7 +47,7 @@ from code_syncer.server.models import (
 )
 from code_syncer.server.run_logs import RunLogStore
 from code_syncer.server.security import constant_time_equals, generate_token, token_digest
-from code_syncer.server.services import notify_events
+from code_syncer.server.services import credential_events, notify_events
 from code_syncer.server.services import policy as policy_service
 
 if TYPE_CHECKING:
@@ -761,7 +761,7 @@ def complete(
     job = db.get(SyncJob, run.job_id)
     if job is None:
         return
-    _mark_invalid_credentials(db, run, items, error, message, error_remote_id)
+    _mark_invalid_credentials(db, run, items, error, message, error_remote_id, settings)
     retrying = False
     if status is RunStatus.SUCCEEDED:
         job.health = "healthy"
@@ -949,6 +949,7 @@ def _mark_invalid_credentials(
     error: ErrorCode | None,
     message: str,
     error_remote_id: str | None,
+    settings: Settings,
 ) -> None:
     """AUTH_FAILED marks the remote's credential invalid (design §8.8, REQ-SRV-03)."""
     remote_ids = {i.target_remote_id for i in items if i.reason_code is ErrorCode.AUTH_FAILED}
@@ -969,6 +970,7 @@ def _mark_invalid_credentials(
                 cred.status = "invalid"
                 cred.last_checked_at = utcnow()
                 cred.last_error = message or "authentication failed"
+                credential_events.invalid(db, cred, settings)
 
 
 def changed_since(cred: Credential, version: int | None) -> bool:

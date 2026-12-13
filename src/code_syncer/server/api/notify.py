@@ -97,6 +97,8 @@ def _set_subscriptions(
     for s in subs:
         if s.job_id is not None:
             ctx.get(SyncJob, s.job_id, "job")  # live jobs of this team only
+            if channels.CREDENTIAL_EVENTS & set(s.events):
+                raise unprocessable("credential events go to team-wide subscriptions only")
     ctx.db.execute(delete(NotifySubscription).where(NotifySubscription.channel_id == channel.id))
     for s in subs:
         ctx.db.add(

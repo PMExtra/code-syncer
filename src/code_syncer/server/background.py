@@ -9,6 +9,7 @@ import time
 from sqlalchemy.orm import Session, sessionmaker
 
 from code_syncer.server.config import Settings
+from code_syncer.server.services import credential_events
 from code_syncer.server.services.probes import schedule_reconciles
 from code_syncer.server.services.retention import run_cleanup
 from code_syncer.server.services.runs import reap_expired_leases
@@ -25,6 +26,7 @@ class BackgroundLoop:
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._run, name="background-loop", daemon=True)
         self._next_cleanup = time.monotonic() + settings.cleanup_delay_seconds
+        self._next_expiry_check = time.monotonic()
 
     def start(self) -> None:
         self._thread.start()
@@ -42,6 +44,22 @@ class BackgroundLoop:
             if queued:
                 log.info("queued %d scheduled reconcile run(s)", queued)
         self.cleanup_if_due()
+        self.expiry_check_if_due()
+
+    def expiry_check_if_due(self) -> None:
+        """Credential expiry reminders, once an interval (design §11.2)."""
+        now = time.monotonic()
+        if now < self._next_expiry_check:
+            return
+        self._next_expiry_check = now + self._settings.expiry_check_interval_seconds
+        try:
+            with self._factory() as db:
+                told = credential_events.check_expiring(db, self._settings)
+        except Exception:
+            log.exception("credential expiry check failed")
+            return
+        if told:
+            log.info("queued %d credential expiry reminder(s)", told)
 
     def cleanup_if_due(self) -> None:
         """Runs the retention clean-up a slice at a time (design §14.3).

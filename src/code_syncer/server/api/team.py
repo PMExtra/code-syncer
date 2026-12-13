@@ -68,7 +68,7 @@ from code_syncer.server.schemas import (
     WebhookOut,
     WebhookSecretOut,
 )
-from code_syncer.server.services import audit_query, platform, policy
+from code_syncer.server.services import audit_query, credential_events, platform, policy
 from code_syncer.server.services import inspections as inspection_service
 from code_syncer.server.services import jobs as job_service
 from code_syncer.server.services import members as member_service
@@ -149,6 +149,9 @@ def _credential_audit(cred: Credential) -> dict[str, object]:
         "git_server_id": cred.git_server_id,
         "username": cred.username,
         "api_enabled": cred.api_enabled,
+        "expires_at": cred.expires_at.isoformat() if cred.expires_at else None,
+        "expiry_reminder_enabled": cred.expiry_reminder_enabled,
+        "reminder_days": cred.reminder_days,
         "secret": "***",
     }
 
@@ -205,6 +208,8 @@ def create_credential(body: CredentialIn, ctx: Ctx, vault: VaultDep) -> Credenti
         kind=body.kind,
         username=body.username,
         expires_at=body.expires_at,
+        expiry_reminder_enabled=body.expiry_reminder_enabled,
+        reminder_days=body.reminder_days,
     )
     if body.api_enabled:
         assert server is not None  # noqa: S101 - hidden servers were refused above
@@ -212,6 +217,8 @@ def create_credential(body: CredentialIn, ctx: Ctx, vault: VaultDep) -> Credenti
             ctx, body.inspection_id, server, body.kind, secret=body.secret
         )
         _enable_api(cred, token, body.expires_at is not None)
+    asked = "expiry_reminder_enabled" in body.model_fields_set
+    _check_reminder(cred, asked=body.expiry_reminder_enabled if asked else None)
     cred.secret_ciphertext, cred.key_version = vault.encrypt(body.secret, f"credential:{cred.id}")
     ctx.db.add(cred)
     try:
@@ -283,6 +290,10 @@ def update_credential(
         reauth = username_changed = True
     if "expires_at" in fields:
         cred.expires_at = body.expires_at
+    if body.expiry_reminder_enabled is not None:
+        cred.expiry_reminder_enabled = body.expiry_reminder_enabled
+    if body.reminder_days is not None:
+        cred.reminder_days = body.reminder_days
     if body.secret is not None:
         cred.secret_ciphertext, cred.key_version = vault.encrypt(
             body.secret, f"credential:{cred.id}"
@@ -293,10 +304,16 @@ def update_credential(
     if reauth:
         # What failed with the old username or secret may now go through (design §9.5).
         job_service.forget_source_state(ctx.db, cred.id)
+        credential_events.cleared(ctx.db, cred.id, credential_events.INVALID)
     if token is not None:
         # The proof calls the API with the token alone: a new username has not been
         # tried with git yet, so the status stays unknown.
         _enable_api(cred, token, False, checked=not username_changed)
+    _check_reminder(
+        cred,
+        asked=body.expiry_reminder_enabled,
+        expiry_given="expires_at" in fields,
+    )
     try:
         ctx.db.flush()
     except IntegrityError as exc:
@@ -327,8 +344,31 @@ def _enable_api(
         raise unprocessable("the expiry comes from the platform while API integration is on")
     cred.api_enabled = True
     cred.expires_at = inspection_service.token_expiry(token)
+    cred.expiry_reminder_enabled = True  # follows the switch (design §11.2)
     if checked:
         cred.status, cred.last_error, cred.last_checked_at = "valid", None, utcnow()
+
+
+def _check_reminder(cred: Credential, *, asked: bool | None, expiry_given: bool = True) -> None:
+    """The expiry reminder's rules once a save has been applied (design §11.2).
+
+    With API integration the reminder follows the switch and the inspected expiry.
+    Without, an expiry is kept only for a reminder: asking for one needs a date,
+    and turning it off forgets the date.
+    """
+    if cred.api_enabled:
+        if asked is False:
+            raise unprocessable("the expiry reminder follows API integration")
+        cred.expiry_reminder_enabled = True
+        return
+    if not cred.expiry_reminder_enabled:
+        if expiry_given and cred.expires_at is not None and asked is not False:
+            raise unprocessable("an expiry date is kept only with the expiry reminder on")
+        cred.expires_at = None
+    elif cred.expires_at is None:
+        if asked or expiry_given:
+            raise unprocessable("the expiry reminder needs an expiry date")
+        cred.expiry_reminder_enabled = False  # API integration off, no expiry known
 
 
 def _inspection_out(task: inspection_service.Task) -> InspectionOut:
@@ -390,6 +430,7 @@ def delete_credential(credential_id: str, ctx: Ctx) -> None:
     if in_use is not None:
         raise unprocessable("credential is used by an enabled job")
     cred.deleted_at = utcnow()
+    credential_events.cleared(ctx.db, cred.id)
     audit.record(
         ctx.db,
         "credential.delete",

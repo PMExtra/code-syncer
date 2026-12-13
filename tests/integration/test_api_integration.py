@@ -70,7 +70,7 @@ def test_platform_api_is_used_only_when_asked_adr_0020(
     assert _api_calls(git_server) == 0
 
     # Saved without any inspection, and tested the same way; its expiry is the user's.
-    cred = _create(p, servers, 201, expires_at="2030-01-01T00:00:00Z")
+    cred = _create(p, servers, 201, expires_at="2030-01-01T00:00:00Z", expiry_reminder_enabled=True)
     assert cred["api_enabled"] is False
     run(p, inspect(p, {"credential_id": cred["id"], "repo_path": "src.git"})["id"])
     assert _api_calls(git_server) == 0
@@ -126,7 +126,9 @@ def test_switching_a_saved_credential_adr_0020(
     platform: Platform, servers: Servers, git_server: GitHttpServer
 ) -> None:
     p = platform
-    cred = _create(p, servers, 201, expires_at="2030-01-01T00:00:00Z")["id"]
+    cred = _create(
+        p, servers, 201, expires_at="2030-01-01T00:00:00Z", expiry_reminder_enabled=True
+    )["id"]
     _patch(p, cred, {"api_enabled": True}, expect=422)
 
     # The saved token is inspected through the API before the switch; that alone
@@ -156,8 +158,9 @@ def test_switching_a_saved_credential_adr_0020(
     # Turning it off needs nothing; the expiry stays for the user to keep up.
     row = cred_row(p, cred)
     assert row.api_enabled is False and row.expires_at is not None
-    out = _patch(p, cred, {"expires_at": None})
-    assert out["expires_at"] is None
+    assert row.expiry_reminder_enabled is True  # followed the switch (design §11.2)
+    out = _patch(p, cred, {"expiry_reminder_enabled": False})  # forgets the date
+    assert out["expires_at"] is None and out["expiry_reminder_enabled"] is False
     audit = p.api.get(p.t("/audit-logs"))["items"]
     assert any(
         a["action"] == "credential.update"
@@ -242,7 +245,7 @@ def test_a_stale_switch_is_cleared_on_save_adr_0020(platform: Platform, servers:
     with p.app.state.sessionmaker() as db:
         db.execute(update(Credential).where(Credential.id == cred).values(api_enabled=True))
         db.commit()
-    out = _patch(p, cred, {"expires_at": "2030-01-01T00:00:00Z"})
+    out = _patch(p, cred, {"expires_at": "2030-01-01T00:00:00Z", "expiry_reminder_enabled": True})
     assert out["api_enabled"] is False and out["expires_at"].startswith("2030-01-01")
     audit = p.api.get(p.t("/audit-logs"))["items"][0]
     assert (audit["before"]["api_enabled"], audit["after"]["api_enabled"]) == (True, False)

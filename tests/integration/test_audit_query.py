@@ -142,9 +142,15 @@ def test_naive_credential_expiry_is_refused(platform: Platform, master_key_env: 
         expect=201,
     )["id"]
     body = {"name": "c", "git_server_id": server, "kind": "token", "username": "u", "secret": "s"}
-    p.api.post(f"{ALPHA}/credentials", {**body, "expires_at": "2027-01-01T00:00:00"}, expect=422)
+    p.api.post(
+        f"{ALPHA}/credentials",
+        {**body, "expires_at": "2027-01-01T00:00:00", "expiry_reminder_enabled": True},
+        expect=422,
+    )
     cred = p.api.post(
-        f"{ALPHA}/credentials", {**body, "expires_at": "2027-01-01T00:00:00Z"}, expect=201
+        f"{ALPHA}/credentials",
+        {**body, "expires_at": "2027-01-01T00:00:00Z", "expiry_reminder_enabled": True},
+        expect=201,
     )
     p.api.call(
         "PATCH", f"{ALPHA}/credentials/{cred['id']}", 422, json={"expires_at": "2027-02-01T00:00"}

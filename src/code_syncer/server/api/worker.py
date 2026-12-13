@@ -62,19 +62,21 @@ def claim(
 
 
 @router.post("/probes/{job_id}/result")
-def report_probe(job_id: str, body: ProbeReport, worker: WorkerDep, db: Db) -> ProbeResultResponse:
+def report_probe(
+    job_id: str, body: ProbeReport, worker: WorkerDep, db: Db, settings: SettingsDep
+) -> ProbeResultResponse:
     del worker  # authenticates the call; the lease token names the probe
-    triggered = probe_service.report_probe(db, job_id, body)
+    triggered = probe_service.report_probe(db, job_id, body, settings)
     db.commit()
     return ProbeResultResponse(triggered=triggered)
 
 
 @router.post("/credential-tasks/{task_id}/result", status_code=204)
 def report_credential_task(
-    task_id: str, body: CredentialTaskReport, worker: WorkerDep, db: Db
+    task_id: str, body: CredentialTaskReport, worker: WorkerDep, db: Db, settings: SettingsDep
 ) -> None:
     del worker  # authenticates the call; the lease token names the task
-    task, updated = inspection_service.report(db, task_id, body)
+    task, updated = inspection_service.report(db, task_id, body, settings)
     try:
         db.commit()
     except Exception:
