@@ -682,7 +682,7 @@ stateDiagram-v2
 - **亲和**：`preferred_worker_id` 指向其他在线 Worker 的运行，只有在等待超过
   亲和窗口（默认 30 秒）后，当前 Worker 才能领取。
 - 领取后状态改为 `running`，绑定 `config_revision_id = current_revision_id`，
-  并生成不可预测的 `lease_token` 和 `lease_expires_at`（默认 90 秒）。
+  并生成不可预测的 `lease_token` 和 `lease_expires_at`（默认 90 秒，可配置，见第 17.4 节）。
 - Worker 每 30 秒续租；续租、上报日志、上报结果都 MUST 携带 `lease_token`。
   令牌不匹配时返回 `409`，Worker 应立即放弃该运行。
 - 校验租约、回收过期租约、取消运行都先锁定该运行再读取并决定，
@@ -714,7 +714,7 @@ stateDiagram-v2
 | 结果 | `health` | `retry_attempt` 与重试 |
 | --- | --- | --- |
 | `succeeded` | 若为 `failing` 则置为 `healthy` 并产生恢复事件 | 清零 |
-| `partial` / `failed`，含可重试失败，且未达上限（默认 3；`UNKNOWN_ERROR` 仅在尚未重试过时） | 置为 `failing` | 加 1，创建 `retry` 触发，`not_before = now + 10s × 2^(n-1)` |
+| `partial` / `failed`，含可重试失败，且未达上限（默认 3，可配置；`UNKNOWN_ERROR` 仅在尚未重试过时） | 置为 `failing` | 加 1，创建 `retry` 触发，`not_before = now + 基数 × 2^(n-1)`（基数默认 10 秒） |
 | `partial` / `failed`，含可重试失败，但已达上限 | 置为 `failing` | 不变，不重试 |
 | `partial` / `failed`，不含可重试失败（例如只有 `reject` 导致的失败） | 置为 `failing` | 清零，不重试 |
 | `canceled` | 不变 | 不变 |
@@ -1166,24 +1166,50 @@ Server 的网络相关配置（配置方式见第 17 节）：
 
 | 数据 | 条件 | 默认保留期 | 配置项 |
 | --- | --- | --- | --- |
-| Ref 结果 | `action = noop`，或 `status = planned`（试运行） | 7 天 | `retention.unchanged_days` |
+| Ref 结果 | `action = noop` 且 `status` 不是 `failed` / `skipped`，或 `status = planned`（试运行） | 7 天 | `retention.unchanged_days` |
 | Ref 结果 | `status = success` 且为实际变更 | 永久 | `retention.changed_days`（空表示永久） |
 | Ref 结果 | `status ∈ failed / skipped` | 90 天 | `retention.failed_days` |
-| 运行记录 | 仍有被保留的 Ref 结果 | 随 Ref 结果保留 | — |
+| 运行记录 | 仍有被保留的 Ref 结果，或被 Ref 当前状态引用（`RefState.last_run_id`） | 随引用方保留 | — |
 | 运行记录 | 没有被保留的 Ref 结果且 `status = failed` | 90 天 | `retention.failed_days` |
 | 运行记录 | 其余 | 7 天 | `retention.unchanged_days` |
 | 执行日志 | `has_changes = true` | 1 年 | `retention.log_days` |
 | 执行日志 | `has_changes = false` | 随运行记录删除 | — |
 | 操作审计 | — | 1 年 | `retention.audit_days` |
 | 配置版本 | 被保留的运行引用，或为当前版本 | 随引用方保留 | — |
+| 配置版本 | 其余 | 与操作审计相同（1 年） | `retention.audit_days` |
 | Ref 当前状态 | — | 不按时间清理，见第 14.4 节 | — |
 
-- 保留期从 Ref 结果的 `scanned_at`（运行记录与日志从 `finished_at`）起算。
-- 后台循环每天执行一次清理，按批次删除，避免长事务。
+- 保留期从 Ref 结果的 `scanned_at`（运行记录与日志从 `finished_at`，操作审计与
+  配置版本从 `created_at`）起算。
+  排队中与执行中的运行不清理。
+- 失败与跳过的 Ref 结果不论 `action` 都按 90 天保留：目标仓库无法列出 ref 时，
+  该目标的失败记为一条 `action = noop` 的结果。
+- 运行被 Ref 当前状态引用时保留：没有变化的作业不产生新运行，它最近一次运行可能
+  早已超过保留期，删除后当前状态将指向不存在的运行。这样保留的运行每个作业只有
+  少数几条，其 Ref 结果仍按上表清理。
+- 删除运行时一并删除它的触发记录与执行日志文件。`has_changes = true` 的运行在
+  日志超过保留期后只删除日志文件，并清空 `log_path`。配置版本在既不是作业的
+  当前版本、也不被任何剩余运行引用，且创建时间早于审计保留期时删除：
+  版本历史可供查看与对比（`REQ-AUD-05`），审计记录也通过版本号引用它；
+  版本号不重新编排。
+- 后台循环在启动后不久执行一次清理，之后每天一次。清理按批次（每批 1000 行）
+  删除并逐批提交，避免长事务；每次占用后台循环不超过 2 秒，未完成的部分在之后的
+  循环中继续，不推迟租约回收等其他工作。数据库只用于删除，文件在对应记录删除并
+  提交后再删除；删除文件失败只记录日志。清理出错时记录日志，几分钟后重试。
+- 清理所用的查询都有索引支撑：Ref 结果按 `(status, scanned_at)` 与
+  `(action, scanned_at)`，运行按 `finished_at` 与 `config_revision_id`，
+  待过期的日志按 `has_changes = true` 且 `log_path` 非空的部分索引，
+  Ref 当前状态按 `last_run_id`。
 - 执行日志以 gzip 文件保存在 Server 数据目录下（`logs/<yyyy>/<mm>/<run_id>.log.gz`），
-  数据库只保存路径与大小。
-- 单次运行日志超过上限（默认 10 MB）时，保留开头与结尾各一半，中间替换为截断标记，
-  并设置 `log_truncated`。
+  数据库只保存路径与大小。`log_size` 是 Worker 上报的全部日志字节数，
+  截断时大于实际保存的大小。
+- 单次运行日志超过上限（`retention.log_max_mb`，默认 10 MiB）时，保留开头与结尾
+  各一半，中间替换为截断标记，并设置 `log_truncated`。日志是逐段追加的：开头一半
+  直接写入日志文件；之后的内容写入同目录下的尾部文件，尾部文件超过上限时只保留
+  最后一半。运行结束（结果上报或租约回收）并提交后，把尾部追加到日志文件，
+  超出上限时先写截断标记（含截去的字节数）；日志文件读写失败只记录日志，
+  不影响运行结束。截断点尽量落在换行处。运行结束前读取日志时，返回开头、
+  截断标记（如已截断）与当前尾部。
 
 ### 14.4 Ref 当前状态
 
@@ -1471,9 +1497,17 @@ docs/        需求、设计、ADR
 | `worker.tls.verify` | `ca` | `--tls-verify` | 见第 12.3 节 |
 | `worker.tls.ca_file` | 空 | `--ca-file` | 见第 12.3 节 |
 | `worker.tls.insecure_ack` | 空 | 无 | 见第 12.3 节；刻意不提供命令行参数 |
+| `server.scheduling.lease_seconds` | `90` | 无 | 运行租约时长（30–3600 秒），见第 9.3 节；Worker 每三分之一租约续租一次 |
+| `server.scheduling.retry_max_attempts` | `3` | 无 | 可重试失败的自动重试次数上限（0–10，0 表示不自动重试），见第 9.4 节 |
+| `server.scheduling.retry_base_seconds` | `10` | 无 | 重试退避的基数（1–3600 秒），第 n 次重试等待基数 × 2^(n-1) |
+| `retention.unchanged_days` | `7` | 无 | 见第 14.3 节；以下保留期均为正整数天数 |
+| `retention.failed_days` | `90` | 无 | 见第 14.3 节 |
+| `retention.changed_days` | 空 | 无 | 见第 14.3 节；空表示永久保留 |
+| `retention.log_days` | `365` | 无 | 见第 14.3 节 |
+| `retention.audit_days` | `365` | 无 | 见第 14.3 节 |
+| `retention.log_max_mb` | `10` | 无 | 单次运行执行日志的上限（MiB，1–100），见第 14.3 节 |
 
-- `server` 与 `all-in-one` 读取顶层与 `server.*`；独立 Worker 读取 `worker.*`。
+- `server` 与 `all-in-one` 读取顶层、`server.*` 与 `retention.*`；独立 Worker 读取 `worker.*`。
   同一个文件可以同时包含两部分，各入口忽略与自己无关的部分。
-- 数据保留的配置项（`retention.*`，第 14.3 节）随清理功能一起实现（M3）。
 - `all-in-one` 的内置 Worker 不读取 `worker.*`：它连接本机地址（第 10.1 节），
   缓存放在数据目录下。
