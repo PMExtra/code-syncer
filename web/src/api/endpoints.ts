@@ -11,6 +11,10 @@ import type {
   JobSave,
   Me,
   Member,
+  NotifyChannel,
+  NotifyChannelInput,
+  NotifyChannelUpdate,
+  NotifyTest,
   Page,
   RefResult,
   RefState,
@@ -92,6 +96,16 @@ export const api = {
     request<Inspection>("POST", `${team(slug)}/credential-inspections`, body),
   inspection: (slug: string, id: string) =>
     request<Inspection>("GET", `${team(slug)}/credential-inspections/${id}`),
+
+  notifyChannels: (slug: string) => request<Page<NotifyChannel>>("GET", `${team(slug)}/notify-channels`),
+  createNotifyChannel: (slug: string, body: NotifyChannelInput) =>
+    request<NotifyChannel>("POST", `${team(slug)}/notify-channels`, body),
+  updateNotifyChannel: (slug: string, id: string, body: NotifyChannelUpdate) =>
+    request<NotifyChannel>("PATCH", `${team(slug)}/notify-channels/${id}`, body),
+  deleteNotifyChannel: (slug: string, id: string) =>
+    request<void>("DELETE", `${team(slug)}/notify-channels/${id}`),
+  testNotifyChannel: (slug: string, id: string) =>
+    request<NotifyTest>("POST", `${team(slug)}/notify-channels/${id}/test`),
 
   members: (slug: string) => request<Page<Member>>("GET", `${team(slug)}/members`),
   setMember: (slug: string, username: string, role: Role) =>

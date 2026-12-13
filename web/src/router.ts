@@ -37,6 +37,7 @@ const routes: RouteRecordRaw[] = [
       { path: "runs/:runId", name: "run", component: () => import("@/views/RunView.vue") },
       { path: "credentials", name: "credentials", component: () => import("@/views/CredentialsView.vue") },
       { path: "members", name: "members", component: () => import("@/views/MembersView.vue") },
+      { path: "notifications", name: "notifications", component: () => import("@/views/NotificationsView.vue") },
       {
         path: "audit",
         name: "audit",
@@ -58,6 +59,11 @@ const routes: RouteRecordRaw[] = [
       { path: "git-servers", name: "admin-servers", component: () => import("@/views/admin/ServersView.vue") },
       { path: "workers", name: "admin-workers", component: () => import("@/views/admin/WorkersView.vue") },
       { path: "runs", name: "admin-runs", component: () => import("@/views/admin/RunsView.vue") },
+      {
+        path: "notify-settings",
+        name: "admin-notify",
+        component: () => import("@/views/admin/NotifySettingsView.vue"),
+      },
       { path: "audit", name: "admin-audit", component: () => import("@/views/admin/AuditView.vue") },
     ],
   },

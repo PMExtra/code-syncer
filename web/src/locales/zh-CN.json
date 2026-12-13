@@ -25,7 +25,8 @@
     "logout": "退出登录",
     "credentials": "凭据",
     "members": "成员",
-    "audit": "操作审计"
+    "audit": "操作审计",
+    "notifications": "通知"
   },
   "login": {
     "username": "用户名",
@@ -311,6 +312,18 @@
       "active": "启用",
       "paused": "暂停",
       "disabled": "停用"
+    },
+    "channelKind": {
+      "webhook": "Webhook",
+      "wecom": "企业微信",
+      "dingtalk": "钉钉",
+      "feishu": "飞书"
+    },
+    "teamEvent": {
+      "run_failed": "运行失败",
+      "run_recovered": "恢复成功",
+      "ref_force_updated": "强制更新",
+      "ref_deleted": "引用删除"
     }
   },
   "errors": {
@@ -527,6 +540,7 @@
       "admin-zones": "区域与流向",
       "admin-servers": "Git 服务器",
       "admin-workers": "Worker",
+      "admin-notify": "通知设置",
       "admin-runs": "全部运行",
       "admin-audit": "操作审计"
     },
@@ -612,6 +626,60 @@
     },
     "runs": {
       "deleted": "已删除"
+    },
+    "notify": {
+      "allowedHosts": "允许的通知主机",
+      "placeholder": "qyapi.weixin.qq.com\noapi.dingtalk.com\n*.example.com",
+      "hint": "每行一个主机名；*.example.com 只匹配其子域名，不含 example.com 本身。团队渠道与测试发送都只能指向这些主机。",
+      "unrestricted": "列表为空：通知地址可以指向任何主机。"
     }
+  },
+  "notify": {
+    "title": "通知渠道",
+    "add": "添加渠道",
+    "newTitle": "添加通知渠道",
+    "editTitle": "修改通知渠道",
+    "empty": "还没有通知渠道",
+    "name": "名称",
+    "kind": "类型",
+    "url": "地址",
+    "enabled": "启用",
+    "disabled": "已停用",
+    "signed": "签名",
+    "keepUrl": "留空保持不变（{hint}）",
+    "urlHint": {
+      "webhook": "https://…，接收 JSON 的 HTTP(S) 地址",
+      "wecom": "群机器人的 Webhook 地址，含 key 参数",
+      "dingtalk": "自定义机器人的 Webhook 地址，含 access_token",
+      "feishu": "自定义机器人的 Webhook 地址"
+    },
+    "urlSecret": "地址可能含有密钥，保存后只显示主机部分。",
+    "secret": "签名密钥",
+    "keepSecret": "留空保持不变",
+    "noSecret": "可选",
+    "clearSecret": "清除签名密钥",
+    "secretHint": {
+      "webhook": "设置后每条请求带 HMAC-SHA256 签名头，便于接收方校验。",
+      "dingtalk": "机器人安全设置选择“加签”时填写。",
+      "feishu": "机器人安全设置启用“签名校验”时填写。"
+    },
+    "subscriptions": "订阅",
+    "job": "任务",
+    "allJobs": "全部任务",
+    "jobDeleted": "任务已删除",
+    "addSubscription": "添加订阅",
+    "needEvents": "每条订阅至少选择一个事件。",
+    "deletedJobsGo": "已删除任务的订阅会在保存时移除。",
+    "noSubscriptions": "未订阅任何事件，不会收到通知。",
+    "lastDelivery": "最近投递",
+    "deliveryOk": "成功",
+    "deliveryFailed": "失败",
+    "test": "发送测试",
+    "testOk": "测试消息已发送",
+    "testFailed": "测试发送失败：{error}",
+    "saved": "已保存",
+    "deleted": "已删除",
+    "deleteConfirm": "删除通知渠道“{name}”？尚未投递的通知将被丢弃。",
+    "subscriptionLine": "{job}：{events}"
   }
 }

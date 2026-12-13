@@ -294,3 +294,54 @@ export interface AuditLog {
   after: Record<string, unknown> | null;
   created_at: string;
 }
+
+// Notifications (REQ-NTF-01, design §13).
+export type ChannelKind = "webhook" | "wecom" | "dingtalk" | "feishu";
+export type TeamEvent = "run_failed" | "run_recovered" | "ref_force_updated" | "ref_deleted";
+
+export interface SubscriptionInput {
+  job_id: string | null; // null: every job of the team
+  events: TeamEvent[];
+}
+
+export interface Subscription extends SubscriptionInput {
+  job_name: string | null;
+  job_deleted: boolean;
+}
+
+// Never carries the URL or the secret: only a hint (design §13.3).
+export interface NotifyChannel {
+  id: string;
+  name: string;
+  kind: ChannelKind;
+  url_hint: string;
+  has_secret: boolean;
+  enabled: boolean;
+  last_delivery_at: string | null;
+  last_delivery_result: string | null;
+  created_at: string;
+  subscriptions: Subscription[];
+}
+
+export interface NotifyChannelInput {
+  name: string;
+  kind: ChannelKind;
+  url: string;
+  secret?: string;
+  enabled: boolean;
+  subscriptions: SubscriptionInput[];
+}
+
+export interface NotifyChannelUpdate {
+  name?: string;
+  url?: string;
+  secret?: string;
+  clear_secret?: boolean;
+  enabled?: boolean;
+  subscriptions?: SubscriptionInput[];
+}
+
+export interface NotifyTest {
+  ok: boolean;
+  error: string;
+}

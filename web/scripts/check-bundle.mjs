@@ -26,8 +26,8 @@ const FIRST_VISIT = {
 const FORBIDDEN = [
   /^src\/views\/admin\//,
   /^src\/components\/AdminLayout\.vue$/,
-  /^src\/views\/(JobEditView|CredentialsView|MembersView|AuditView)\.vue$/,
-  /^src\/components\/(CredentialDialog|WebhookPanel|ServerSelect|SecretOnceDialog|AuditTable)\.vue$/,
+  /^src\/views\/(JobEditView|CredentialsView|MembersView|AuditView|NotificationsView)\.vue$/,
+  /^src\/components\/(CredentialDialog|NotifyChannelDialog|WebhookPanel|ServerSelect|SecretOnceDialog|AuditTable)\.vue$/,
 ];
 
 // Largest first visit, gzip, scripts and styles together (design §15.1): the

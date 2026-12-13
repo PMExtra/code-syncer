@@ -11,7 +11,7 @@ const route = useRoute();
 const router = useRouter();
 
 const team = computed(() => String(route.params.team));
-const MENU = ["runs", "credentials", "members", "audit"];
+const MENU = ["runs", "credentials", "notifications", "members", "audit"];
 const activeMenu = computed(() => {
   const name = String(route.name);
   return MENU.find((m) => name === m || (m === "runs" && name === "run")) ?? "overview";
@@ -45,6 +45,9 @@ async function onCommand(command: string): Promise<void> {
         </el-menu-item>
         <el-menu-item index="credentials" :route="{ name: 'credentials', params: { team } }">
           {{ t("nav.credentials") }}
+        </el-menu-item>
+        <el-menu-item index="notifications" :route="{ name: 'notifications', params: { team } }">
+          {{ t("nav.notifications") }}
         </el-menu-item>
         <el-menu-item index="members" :route="{ name: 'members', params: { team } }">
           {{ t("nav.members") }}

@@ -11,7 +11,7 @@ const session = useSession();
 const route = useRoute();
 const router = useRouter();
 
-const MENU = ["admin-teams", "admin-users", "admin-zones", "admin-servers", "admin-workers", "admin-runs", "admin-audit"];
+const MENU = ["admin-teams", "admin-users", "admin-zones", "admin-servers", "admin-workers", "admin-notify", "admin-runs", "admin-audit"];
 const active = computed(() => String(route.name));
 
 async function onCommand(command: string): Promise<void> {

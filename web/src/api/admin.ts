@@ -107,6 +107,11 @@ export interface AdminAuditQuery extends AuditQuery {
   platform_only?: string;
 }
 
+// Hosts notification URLs may point to; empty means any (ADR-0021).
+export interface NotifySettings {
+  allowed_hosts: string[];
+}
+
 const A = "/admin";
 
 export const admin = {
@@ -158,6 +163,8 @@ export const admin = {
 
   runs: (query: { team_id?: string; status?: string; cursor?: string | null }) =>
     request<Page<AdminRun>>("GET", withQuery(`${A}/runs`, query)),
+  notifySettings: () => request<NotifySettings>("GET", `${A}/notify-settings`),
+  saveNotifySettings: (body: NotifySettings) => request<NotifySettings>("PUT", `${A}/notify-settings`, body),
   auditLogs: (query: AdminAuditQuery) =>
     request<Page<AuditLog>>("GET", withQuery(`${A}/audit-logs`, { ...query })),
 };
