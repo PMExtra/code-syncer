@@ -90,7 +90,11 @@ export interface Run {
   error_message: string | null;
   has_changes: boolean;
   cancel_requested: boolean;
+  queue_reason: QueueReason | null;
 }
+
+// Why a queued run waits (REQ-EXE-04, design §10.5).
+export type QueueReason = "scheduled" | "job_busy" | "no_worker" | "waiting";
 
 export interface Trigger {
   type: string;
@@ -309,10 +313,13 @@ export type TeamEvent =
   | "ref_deleted"
   | "credential_invalid"
   | "credential_expiring";
+// Events of the platform, for platform channels only (design §10.5, §13.3).
+export type PlatformEvent = "worker_offline" | "worker_recovered" | "worker_incompatible" | "no_available_worker";
+export type NotifyEvent = TeamEvent | PlatformEvent;
 
 export interface SubscriptionInput {
-  job_id: string | null; // null: every job of the team
-  events: TeamEvent[];
+  job_id: string | null; // null: every job of the team (always, on a platform channel)
+  events: NotifyEvent[];
 }
 
 export interface Subscription extends SubscriptionInput {

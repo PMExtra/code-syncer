@@ -3,13 +3,14 @@ import { ElMessage } from "element-plus";
 import { computed, reactive, ref } from "vue";
 import { useI18n } from "vue-i18n";
 
-import { api } from "@/api/endpoints";
-import type { ChannelKind, Job, NotifyChannel, NotifyChannelUpdate, SubscriptionInput, TeamEvent } from "@/api/types";
+import { channelApi } from "@/api/channels";
+import type { ChannelKind, Job, NotifyChannel, NotifyChannelUpdate, NotifyEvent, SubscriptionInput } from "@/api/types";
 import { errorText } from "@/i18n";
-import { CHANNEL_KINDS, eventsFor, SIGNED_KINDS } from "@/notify";
+import { CHANNEL_KINDS, eventsFor, PLATFORM_EVENTS, SIGNED_KINDS } from "@/notify";
 
-// Create a notification channel, or change one (REQ-NTF-01, design §13.3).
-const props = defineProps<{ team: string; jobs: Job[]; channel: NotifyChannel | null }>();
+// Create a notification channel, or change one (REQ-NTF-01, design §13.3). With no team,
+// a platform channel: one subscription, of platform events.
+const props = defineProps<{ team: string | null; jobs: Job[]; channel: NotifyChannel | null }>();
 const emit = defineEmits<{ saved: [NotifyChannel]; close: [] }>();
 const { t } = useI18n();
 
@@ -20,9 +21,11 @@ interface Row {
   job_id: string;
   job_name: string | null;
   job_deleted: boolean;
-  events: TeamEvent[];
+  events: NotifyEvent[];
 }
 
+const platform = props.team === null;
+const channels = channelApi(props.team);
 const editing = props.channel !== null;
 const savedRows = (props.channel?.subscriptions ?? []).map((s) => ({ ...s, job_id: s.job_id ?? ALL, events: [...s.events] }));
 const form = reactive({
@@ -35,7 +38,14 @@ const form = reactive({
   enabled: props.channel?.enabled ?? true,
   rows: (editing
     ? savedRows
-    : [{ job_id: ALL, job_name: null, job_deleted: false, events: ["run_failed", "run_recovered"] }]) as Row[],
+    : [
+        {
+          job_id: ALL,
+          job_name: null,
+          job_deleted: false,
+          events: platform ? [...PLATFORM_EVENTS] : ["run_failed", "run_recovered"],
+        },
+      ]) as Row[],
 });
 const saving = ref(false);
 const error = ref("");
@@ -63,13 +73,16 @@ const signed = computed(() => SIGNED_KINDS.includes(form.kind));
 // A deleted job cannot be subscribed again: such rows go when saved.
 const kept = computed(() => form.rows.filter((r) => !r.job_deleted));
 const hasDeleted = computed(() => form.rows.some((r) => r.job_deleted));
+function choices(row: Row): NotifyEvent[] {
+  return eventsFor(platform ? "platform" : row.job_id === ALL);
+}
 const incomplete = computed(() =>
-  form.rows.some((r) => !r.job_deleted && !r.events.some((e) => eventsFor(r.job_id === ALL).includes(e))),
+  form.rows.some((r) => !r.job_deleted && !r.events.some((e) => choices(r).includes(e))),
 );
 const subscriptions = computed<SubscriptionInput[]>(() => kept.value.map((r) => ({
     job_id: r.job_id === ALL ? null : r.job_id,
     // Credential events have no job: a row moved off the whole team drops them.
-    events: r.events.filter((e) => eventsFor(r.job_id === ALL).includes(e)),
+    events: r.events.filter((e) => choices(r).includes(e)),
   })),
 );
 const canSave = computed(
@@ -82,7 +95,8 @@ function taken(jobId: string, row: Row): boolean {
 
 function addRow(): void {
   const free = [ALL, ...props.jobs.map((j) => j.id)].find((id) => !form.rows.some((r) => r.job_id === id));
-  form.rows.push({ job_id: free ?? ALL, job_name: null, job_deleted: false, events: ["run_failed"] });
+  const events: NotifyEvent[] = platform ? [...PLATFORM_EVENTS] : ["run_failed"];
+  form.rows.push({ job_id: free ?? ALL, job_name: null, job_deleted: false, events });
 }
 
 function same(a: SubscriptionInput[], b: SubscriptionInput[]): boolean {
@@ -105,9 +119,9 @@ async function save(): Promise<void> {
       if (form.clearSecret && !form.secret) body.clear_secret = true;
       const before = props.channel.subscriptions.map((s) => ({ job_id: s.job_id, events: s.events }));
       if (!same(subscriptions.value, before)) body.subscriptions = subscriptions.value;
-      saved = await api.updateNotifyChannel(props.team, props.channel.id, body);
+      saved = await channels.update(props.channel.id, body);
     } else {
-      saved = await api.createNotifyChannel(props.team, {
+      saved = await channels.create({
         name: form.name.trim(),
         kind: form.kind,
         url: form.url.trim(),
@@ -175,8 +189,9 @@ async function save(): Promise<void> {
       <el-form-item :label="t('notify.subscriptions')">
         <div class="subs">
           <div v-for="(row, i) in form.rows" :key="i" class="sub">
+            <span v-if="platform" class="job">{{ t("notify.allPlatform") }}</span>
             <el-select
-              v-if="!row.job_deleted"
+              v-else-if="!row.job_deleted"
               v-model="row.job_id"
               class="job"
               :aria-label="t('notify.job')"
@@ -189,13 +204,20 @@ async function save(): Promise<void> {
               <el-tag size="small" type="info">{{ t("notify.jobDeleted") }}</el-tag>
             </span>
             <el-checkbox-group v-model="row.events" :disabled="row.job_deleted">
-              <el-checkbox v-for="e in eventsFor(row.job_id === ALL)" :key="e" :value="e">{{ t(`enums.teamEvent.${e}`) }}</el-checkbox>
+              <el-checkbox v-for="e in choices(row)" :key="e" :value="e">{{ t(`enums.notifyEvent.${e}`) }}</el-checkbox>
             </el-checkbox-group>
             <el-button text type="danger" size="small" @click="form.rows.splice(i, 1)">{{ t("app.delete") }}</el-button>
           </div>
-          <el-button size="small" :disabled="form.rows.length > jobs.length" @click="addRow">{{ t("notify.addSubscription") }}</el-button>
+          <el-button
+            v-if="!platform || form.rows.length === 0"
+            size="small"
+            :disabled="form.rows.length > jobs.length"
+            @click="addRow"
+          >
+            {{ t("notify.addSubscription") }}
+          </el-button>
           <div v-if="incomplete" class="bad">{{ t("notify.needEvents") }}</div>
-          <div class="help">{{ t("notify.teamOnlyEvents") }}</div>
+          <div v-if="!platform" class="help">{{ t("notify.teamOnlyEvents") }}</div>
           <div v-if="hasDeleted" class="help">{{ t("notify.deletedJobsGo") }}</div>
           <div v-if="form.rows.length === 0" class="help">{{ t("notify.noSubscriptions") }}</div>
         </div>

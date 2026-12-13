@@ -3,6 +3,7 @@ import { useI18n } from "vue-i18n";
 import { RouterLink } from "vue-router";
 
 import type { Run } from "@/api/types";
+import QueueReason from "@/components/QueueReason.vue";
 import StatusTag from "@/components/StatusTag.vue";
 import { dateTime, duration } from "@/format";
 import { codeText } from "@/i18n";
@@ -29,6 +30,7 @@ const { t } = useI18n();
     <el-table-column :label="t('run.status')" width="110">
       <template #default="{ row }">
         <StatusTag kind="runStatus" :value="row.status" />
+        <div><QueueReason :reason="row.queue_reason" /></div>
       </template>
     </el-table-column>
     <el-table-column :label="t('run.duration')" width="130">

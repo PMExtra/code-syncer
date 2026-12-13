@@ -6,6 +6,7 @@ import { RouterLink, useRoute } from "vue-router";
 import { ApiError } from "@/api/client";
 import { api } from "@/api/endpoints";
 import type { Job, RunDetail } from "@/api/types";
+import QueueReason from "@/components/QueueReason.vue";
 import StatusTag from "@/components/StatusTag.vue";
 import { usePaged } from "@/composables/paged";
 import { dateTime, duration, shortSha } from "@/format";
@@ -69,6 +70,7 @@ onMounted(async () => {
       <div class="page-header">
         <h1>{{ t("run.title") }}</h1>
         <StatusTag kind="runStatus" :value="run.status" />
+        <QueueReason :reason="run.queue_reason" />
         <el-tag v-if="run.dry_run" size="small">{{ t("run.dryRun") }}</el-tag>
         <el-tag v-if="run.cancel_requested" size="small" type="warning">{{ t("run.cancelRequested") }}</el-tag>
       </div>

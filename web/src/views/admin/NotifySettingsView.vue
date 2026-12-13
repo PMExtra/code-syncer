@@ -4,10 +4,12 @@ import { computed, onMounted, ref } from "vue";
 import { useI18n } from "vue-i18n";
 
 import { admin } from "@/api/admin";
+import NotifyChannelPanel from "@/components/NotifyChannelPanel.vue";
 import { errorText } from "@/i18n";
 import { parseHosts } from "@/notify";
 
-// The hosts notification URLs may point to (REQ-NTF-03, ADR-0021).
+// The hosts notification URLs may point to (REQ-NTF-03, ADR-0021), and the platform
+// channels (design §13.3).
 const { t } = useI18n();
 
 const text = ref("");
@@ -54,6 +56,7 @@ onMounted(load);
     <div class="page-header">
       <h1>{{ t("admin.nav.admin-notify") }}</h1>
     </div>
+    <h2>{{ t("admin.notify.hosts") }}</h2>
     <el-form label-position="top" class="form" @submit.prevent="save">
       <el-form-item :label="t('admin.notify.allowedHosts')">
         <el-input v-model="text" type="textarea" :rows="8" :placeholder="t('admin.notify.placeholder')" />
@@ -69,10 +72,27 @@ onMounted(load);
     </el-form>
     <el-alert v-if="error" :title="error" type="error" :closable="false" class="note" />
     <el-button type="primary" :loading="saving" :disabled="!changed || loading" @click="save">{{ t("app.save") }}</el-button>
+
+    <NotifyChannelPanel :team="null" :can-edit="true" class="channels">
+      <template #title>
+        <div>
+          <h2>{{ t("admin.notify.channels") }}</h2>
+          <div class="help">{{ t("admin.notify.channelsHint") }}</div>
+        </div>
+      </template>
+    </NotifyChannelPanel>
   </div>
 </template>
 
 <style scoped>
+h2 {
+  margin: 0 0 8px;
+  font-size: 16px;
+  font-weight: 600;
+}
+.channels {
+  margin-top: 32px;
+}
 .form {
   max-width: 640px;
 }

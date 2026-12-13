@@ -3,6 +3,7 @@ import { onMounted, reactive, ref, watch } from "vue";
 import { useI18n } from "vue-i18n";
 
 import { admin, type Team } from "@/api/admin";
+import QueueReason from "@/components/QueueReason.vue";
 import StatusTag from "@/components/StatusTag.vue";
 import { usePaged } from "@/composables/paged";
 import { dateTime, duration } from "@/format";
@@ -67,7 +68,10 @@ onMounted(async () => {
       </el-table-column>
       <el-table-column :label="t('run.job')" prop="job_name" min-width="160" />
       <el-table-column :label="t('run.status')" width="100">
-        <template #default="{ row }"><StatusTag kind="runStatus" :value="row.status" /></template>
+        <template #default="{ row }">
+          <StatusTag kind="runStatus" :value="row.status" />
+          <div><QueueReason :reason="row.queue_reason" /></div>
+        </template>
       </el-table-column>
       <el-table-column :label="t('run.duration')" width="110">
         <template #default="{ row }">{{ duration(row.started_at, row.finished_at) }}</template>

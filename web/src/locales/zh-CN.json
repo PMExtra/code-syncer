@@ -319,13 +319,23 @@
       "dingtalk": "钉钉",
       "feishu": "飞书"
     },
-    "teamEvent": {
+    "notifyEvent": {
       "run_failed": "运行失败",
       "run_recovered": "恢复成功",
       "ref_force_updated": "强制更新",
       "ref_deleted": "引用删除",
       "credential_invalid": "凭据失效",
-      "credential_expiring": "凭据即将到期"
+      "credential_expiring": "凭据即将到期",
+      "worker_offline": "Worker 离线",
+      "worker_recovered": "Worker 恢复",
+      "worker_incompatible": "Worker 版本不兼容",
+      "no_available_worker": "没有可用 Worker"
+    },
+    "queueReason": {
+      "scheduled": "等待计划时间",
+      "job_busy": "等待同作业的运行结束",
+      "no_worker": "没有可用的 Worker",
+      "waiting": "等待 Worker 领取"
     }
   },
   "errors": {
@@ -639,8 +649,11 @@
     "notify": {
       "allowedHosts": "允许的通知主机",
       "placeholder": "qyapi.weixin.qq.com\noapi.dingtalk.com\n*.example.com",
-      "hint": "每行一个主机名；*.example.com 只匹配其子域名，不含 example.com 本身。团队渠道与测试发送都只能指向这些主机。",
-      "unrestricted": "列表为空：通知地址可以指向任何主机。"
+      "hint": "每行一个主机名；*.example.com 只匹配其子域名，不含 example.com 本身。团队与平台的通知渠道、测试发送都只能指向这些主机。",
+      "unrestricted": "列表为空：通知地址可以指向任何主机。",
+      "hosts": "通知主机",
+      "channels": "平台通知渠道",
+      "channelsHint": "平台渠道接收 Worker 离线、恢复、版本不兼容与没有可用 Worker 等平台事件。"
     }
   },
   "notify": {
@@ -690,6 +703,7 @@
     "deleted": "已删除",
     "deleteConfirm": "删除通知渠道“{name}”？尚未投递的通知将被丢弃。",
     "subscriptionLine": "{job}：{events}",
-    "teamOnlyEvents": "凭据事件只能在“全部任务”的订阅中选择。"
+    "teamOnlyEvents": "凭据事件只能在“全部任务”的订阅中选择。",
+    "allPlatform": "平台"
   }
 }

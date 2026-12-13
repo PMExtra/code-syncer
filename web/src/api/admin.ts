@@ -1,6 +1,19 @@
 // The platform administration API (design §5.1, §15.1).
 import { request, withQuery } from "./client";
-import type { Access, AuditLog, Member, Page, Role, RunStatus, User } from "./types";
+import type {
+  Access,
+  AuditLog,
+  Member,
+  NotifyChannel,
+  NotifyChannelInput,
+  NotifyChannelUpdate,
+  NotifyTest,
+  Page,
+  QueueReason,
+  Role,
+  RunStatus,
+  User,
+} from "./types";
 import type { AuditQuery } from "./endpoints";
 
 export interface Team {
@@ -100,6 +113,7 @@ export interface AdminRun {
   created_at: string;
   started_at: string | null;
   finished_at: string | null;
+  queue_reason: QueueReason | null;
 }
 
 export interface AdminAuditQuery extends AuditQuery {
@@ -165,6 +179,13 @@ export const admin = {
     request<Page<AdminRun>>("GET", withQuery(`${A}/runs`, query)),
   notifySettings: () => request<NotifySettings>("GET", `${A}/notify-settings`),
   saveNotifySettings: (body: NotifySettings) => request<NotifySettings>("PUT", `${A}/notify-settings`, body),
+  // Platform channels take platform events (design §13.3).
+  notifyChannels: () => request<Page<NotifyChannel>>("GET", `${A}/notify-channels`),
+  createNotifyChannel: (body: NotifyChannelInput) => request<NotifyChannel>("POST", `${A}/notify-channels`, body),
+  updateNotifyChannel: (id: string, body: NotifyChannelUpdate) =>
+    request<NotifyChannel>("PATCH", `${A}/notify-channels/${id}`, body),
+  deleteNotifyChannel: (id: string) => request<void>("DELETE", `${A}/notify-channels/${id}`),
+  testNotifyChannel: (id: string) => request<NotifyTest>("POST", `${A}/notify-channels/${id}/test`),
   auditLogs: (query: AdminAuditQuery) =>
     request<Page<AuditLog>>("GET", withQuery(`${A}/audit-logs`, { ...query })),
 };
