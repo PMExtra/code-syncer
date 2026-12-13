@@ -1117,7 +1117,7 @@ sequenceDiagram
   无限期的凭据不提醒。
   - 启用 API 集成的凭据由检测得到 `expires_at`，提醒随开关开启（开启 API 集成
     时一并置为真，不能单独关闭）。
-  - 其他凭据由用户选择是否提醒（UX-CRED-11）：开启时必须给出 `expires_at`；
+  - 其他凭据由用户选择是否提醒：开启时必须给出 `expires_at`；
     关闭时清空 `expires_at`，因为它只用于提醒。
 - `reminder_days`：1–90，默认 15；自动轮转（P1）实现后，开启轮转时默认 7。
 - 后台循环每小时检查一次：`expires_at - now < reminder_days` 时产生

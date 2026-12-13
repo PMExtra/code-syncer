@@ -621,6 +621,8 @@ Code Syncer 是一个**自托管的 Git 同步中继平台**：
 
 #### M3
 
+验收记录见 [M3 验收记录](./acceptance/m3.md)。
+
 1. Server 与 Worker 分机部署：运行只分配给覆盖全部远程仓库所在区域的 Worker；
    N-1 版本的 Worker 可以正常工作，更旧的版本被拒绝并产生平台事件。
 2. SSH 凭据与 LFS 仓库可以完成同步；LFS 上传失败只影响对应 ref。
