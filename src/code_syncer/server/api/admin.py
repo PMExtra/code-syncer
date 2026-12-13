@@ -11,6 +11,7 @@ from sqlalchemy import and_, or_, select, true, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from code_syncer.core import ssh
 from code_syncer.core.outcome import RunStatus
 from code_syncer.core.providers import api_capable
 from code_syncer.server import audit
@@ -68,6 +69,7 @@ from code_syncer.server.security import (
 )
 from code_syncer.server.services import audit_query, platform, worker_ops
 from code_syncer.server.services import inspections as inspection_service
+from code_syncer.server.services import jobs as job_service
 from code_syncer.server.services import members as member_service
 from code_syncer.server.services.audit_query import AuditFilter
 
@@ -402,6 +404,16 @@ def _check_git_server(db: Db, body: GitServerIn) -> None:
         raise not_found("zone")
     if not body.http_url and not body.ssh_url:
         raise unprocessable("an HTTP(S) or SSH URL is required")
+    if body.ssh_url:
+        # Host keys are registered, never learnt on first contact (ADR-0022).
+        if not body.ssh_known_hosts:
+            raise unprocessable("an SSH URL needs the server's host keys")
+        try:
+            ssh.parse_known_hosts(body.ssh_known_hosts, ssh.parse_address(body.ssh_url))
+        except ssh.SshError as exc:
+            raise ApiError(422, exc.code, str(exc)) from exc
+    elif body.ssh_known_hosts:
+        raise unprocessable("host keys need an SSH URL")
     if body.http_url and not body.http_url.startswith(("https://", "http://")):
         raise unprocessable("http_url must use https:// or http://")
     if body.http_url and body.http_url.startswith("http://") and body.ca_bundle:
@@ -411,8 +423,47 @@ def _check_git_server(db: Db, body: GitServerIn) -> None:
         raise unprocessable("http_url must not contain credentials")
 
 
+def _normalize_ssh(fields: dict[str, Any]) -> None:
+    """``ssh://`` only, without a trailing slash; no SSH URL, no host keys (§8.9)."""
+    if "ssh_url" in fields and not (fields["ssh_url"] or "").strip():
+        fields["ssh_url"] = None  # blank is no SSH URL
+    if fields.get("ssh_url"):
+        try:
+            fields["ssh_url"] = ssh.parse_address(fields["ssh_url"]).url()
+        except ssh.SshError as exc:
+            raise ApiError(422, exc.code, str(exc)) from exc
+    elif "ssh_url" in fields:
+        fields["ssh_known_hosts"] = None
+    if fields.get("ssh_known_hosts") is not None:
+        fields["ssh_known_hosts"] = fields["ssh_known_hosts"].strip() or None
+
+
+def _transports_in_use(db: Db, server: GitServer) -> None:
+    """A transport credentials use cannot go away (design §4.3, ADR-0022)."""
+    kinds = set(
+        db.scalars(
+            select(Credential.kind)
+            .join(Team, Team.id == Credential.team_id)
+            .where(
+                Credential.git_server_id == server.id,
+                Credential.deleted_at.is_(None),
+                Team.deleted_at.is_(None),
+            )
+            .distinct()
+        )
+    )
+    missing = sorted(k for k in kinds if not job_service.has_transport(server, k))
+    if missing:
+        raise unprocessable(
+            "credentials on this server still use the address being removed", kinds=missing
+        )
+
+
 @router.post("/git-servers", status_code=201)
 def create_git_server(body: GitServerIn, auth: AdminAuth, db: Db) -> GitServerOut:
+    fields = body.model_dump()
+    _normalize_ssh(fields)
+    body = GitServerIn.model_validate(fields)
     _check_git_server(db, body)
     server = GitServer(**body.model_dump())
     db.add(server)
@@ -438,9 +489,11 @@ def update_git_server(
     fields = body.model_dump(exclude_unset=True)
     nullable = frozenset({"http_url", "ssh_url", "ca_bundle", "ssh_known_hosts"})
     _reject_nulls(fields, nullable)
+    _normalize_ssh(fields)
     current = {name: getattr(server, name) for name in GitServerIn.model_fields}
     _check_git_server(db, GitServerIn.model_validate(current | fields))  # as it will be
     _patch(server, fields, nullable)
+    _transports_in_use(db, server)
     # The server row is written (locked) before its credentials, the order
     # update_credential takes too; keep it so (design §11.1).
     db.flush()

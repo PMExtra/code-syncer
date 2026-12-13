@@ -280,7 +280,14 @@ def test_git_server_edits_and_deletion_rules(platform: Platform, master_key_env:
     ):
         p.api.call("PATCH", base, 422, json=body)
     p.api.call("PATCH", base, 404, json={"zone_id": "missing"})
-    p.api.call("PATCH", base, 200, json={"ssh_url": "ssh://git@git.example", "http_url": None})
+    ssh_only = {
+        "ssh_url": "ssh://git@git.example",
+        # Host keys come with an SSH URL (ADR-0022).
+        "ssh_known_hosts": "ssh-ed25519 "
+        "AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl",
+        "http_url": None,
+    }
+    p.api.call("PATCH", base, 200, json=ssh_only)
     p.api.call("PATCH", base, 200, json={"http_url": "http://git.invalid"})  # M1 jobs need HTTP
 
     cred = _credential(p.api, ALPHA, server)

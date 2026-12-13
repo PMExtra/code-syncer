@@ -58,7 +58,7 @@ class Task:
     team_id: str
     zone_id: str
     provider: str
-    base_url: str
+    base_url: str  # of the platform API: the HTTP(S) address
     ca_bundle: str | None
     credential: CredentialSpec | None  # dropped once a worker has it
     inspect_token: bool
@@ -77,6 +77,9 @@ class Task:
     finished: float | None = None
     report: CredentialTaskReport | None = None
     credential_updated: bool = False
+    # Where ls-remote goes: by the credential's transport (design §8.9).
+    repo_base: str = ""
+    ssh_known_hosts: str | None = None
 
     @property
     def expires_at(self) -> datetime:
@@ -191,8 +194,6 @@ def _usable_server(ctx: TeamContext, server_id: str) -> GitServer:
         raise unprocessable("unknown git server")  # hidden looks absent (ADR-0019)
     if level < Access.READ:
         raise unprocessable(f"the team has {level.label} access to this git server; read needed")
-    if not server.http_url:
-        raise unprocessable(f"git server {server.name} has no HTTPS URL")
     return server
 
 
@@ -217,19 +218,23 @@ def create(ctx: TeamContext, body: InspectionIn, vault: Vault) -> Task:
         raise unprocessable("API integration needs a token on a platform with an API")
     if not inspect_token and repo_path is None:
         raise unprocessable("nothing to check without a repository path for this credential")
+    try:
+        repo_base, login, known_hosts = run_service.transport(
+            kind, username, server.http_url, server.ssh_url, server.ssh_known_hosts
+        )
+    except ValueError as exc:
+        raise unprocessable(f"git server {server.name}: {exc}") from exc
     if not _online_worker(ctx.db, server.zone_id):
         raise ApiError(409, "NO_WORKER", "no online worker covers this git server's zone")
     task = Task(
         team_id=ctx.team_id,
         zone_id=server.zone_id,
         provider=server.provider,
-        base_url=str(server.http_url),
+        base_url=server.http_url or "",
         ca_bundle=server.ca_bundle,
-        credential=CredentialSpec(
-            kind=kind,
-            username=username or run_service.DEFAULT_TOKEN_USERNAME,
-            secret=secret,
-        ),
+        credential=CredentialSpec(kind=kind, username=login, secret=secret),
+        repo_base=repo_base,
+        ssh_known_hosts=known_hosts,
         inspect_token=inspect_token,
         repo_path=repo_path,
         credential_id=body.credential_id,
@@ -301,9 +306,10 @@ def claim(worker: Worker, limit: int) -> list[CredentialTaskSpec]:
                 id=task.id,
                 role="source",
                 name="test",
-                url=f"{task.base_url.rstrip('/')}/{task.repo_path}",
+                url=f"{task.repo_base}/{task.repo_path}",
                 provider=task.provider,
                 ca_bundle=task.ca_bundle,
+                ssh_known_hosts=task.ssh_known_hosts,
                 credential=credential,
             )
         specs.append(

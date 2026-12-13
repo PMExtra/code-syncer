@@ -194,6 +194,8 @@ class GitServerOut(OrmModel):
     ssh_url: str | None
     zone_id: str
     default_access: str
+    has_ca_bundle: bool = False
+    ssh_host_keys: list[str] = []  # "type SHA256:…" (design §8.9)
 
 
 class TeamGitServerOut(BaseModel):
@@ -317,6 +319,9 @@ class CredentialOut(OrmModel):
     created_at: datetime
     # False while the team's access to the server is below read (ADR-0019).
     usable: bool = True
+    # ssh_key credentials: what to add to the git server (ADR-0022).
+    ssh_public_key: str | None = None
+    ssh_fingerprint: str | None = None
 
 
 class InspectionIn(BaseModel):

@@ -5,6 +5,7 @@ REQ-JOB-01/02, REQ-RULE-01/02, REQ-AUD-05, design §4.3 and §14.1.
 
 from __future__ import annotations
 
+import re
 from collections import Counter
 from collections.abc import Sequence
 from datetime import timedelta
@@ -41,12 +42,29 @@ from code_syncer.server.services import platform, policy
 from code_syncer.server.services import runs as run_service
 from code_syncer.server.team_scope import TeamContext
 
-SUPPORTED_CREDENTIAL_KINDS = frozenset({"token", "basic"})
+SUPPORTED_CREDENTIAL_KINDS = frozenset({"token", "basic", "ssh_key"})
+
+
+def has_transport(server: GitServer, kind: str) -> bool:
+    """SSH keys need the SSH address and host keys, the rest HTTP(S) (design §8.9)."""
+    if kind == "ssh_key":
+        return bool(server.ssh_url and server.ssh_known_hosts)
+    return bool(server.http_url)
+
+
+# git percent-decodes ssh:// URLs (and HTTP servers may too): such paths have many
+# spellings or leave the server's path prefix (design §4.3).
+_PATH_FORBIDDEN = re.compile(r"[\s%?#\\\x00-\x1f\x7f]")
 
 
 def normalize_repo_path(path: str) -> str:
     cleaned = path.strip().strip("/")
-    if not cleaned or "://" in cleaned or any(p in ("", ".", "..") for p in cleaned.split("/")):
+    if (
+        not cleaned
+        or "://" in cleaned
+        or _PATH_FORBIDDEN.search(cleaned)
+        or any(p in ("", ".", "..") for p in cleaned.split("/"))
+    ):
         raise unprocessable(f"invalid repository path: {path!r}")
     return cleaned
 
@@ -74,8 +92,6 @@ def _validate(ctx: TeamContext, data: JobIn) -> dict[str, str]:
         ):
             # Deleted, or hidden from this team: either way absent (ADR-0019).
             raise unprocessable("unknown git server", remote=remote.name)
-        if not server.http_url:
-            raise unprocessable("git server has no HTTPS URL", remote=remote.name)
         cred = ctx.db.scalars(
             ctx.select(Credential).where(Credential.id == remote.credential_id)
         ).first()
@@ -85,6 +101,11 @@ def _validate(ctx: TeamContext, data: JobIn) -> dict[str, str]:
             raise unprocessable("credential belongs to another git server", remote=remote.name)
         if cred.kind not in SUPPORTED_CREDENTIAL_KINDS:
             raise unprocessable(f"credential kind {cred.kind} is not supported yet")
+        if not has_transport(server, cred.kind):
+            raise unprocessable(
+                "the git server has no address for this credential's transport",
+                remote=remote.name,
+            )
         path = normalize_repo_path(remote.repo_path)
         key = (remote.git_server_id, path)
         if key in seen:

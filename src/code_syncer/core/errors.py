@@ -93,7 +93,8 @@ _PATTERNS: tuple[tuple[str, ErrorCode, re.Pattern[str]], ...] = tuple(
         (
             "connect-failed",
             ErrorCode.NETWORK_ERROR,
-            r"connection refused|failed to connect to|couldn't connect to server",
+            r"connection refused|failed to connect to|couldn't connect to server"
+            r"|no route to host|network is unreachable",
         ),
         # A ref deleted between listing and fetching; the executor lists again.
         ("source-ref-vanished", ErrorCode.NETWORK_ERROR, r"couldn't find remote ref"),

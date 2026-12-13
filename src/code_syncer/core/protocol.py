@@ -43,6 +43,8 @@ class RemoteSpec(BaseModel):
     url: str
     provider: str
     ca_bundle: str | None = None
+    # SSH remotes (design §8.9): the server's host keys, as saved.
+    ssh_known_hosts: str | None = None
     credential: CredentialSpec
 
 

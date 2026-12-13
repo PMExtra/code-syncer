@@ -11,6 +11,7 @@ from pydantic import AwareDatetime
 from sqlalchemy import and_, or_, select, tuple_
 from sqlalchemy.exc import IntegrityError
 
+from code_syncer.core import ssh
 from code_syncer.core.outcome import RunStatus
 from code_syncer.core.plan import CHANGE_ACTIONS, ItemStatus
 from code_syncer.core.policy import Access
@@ -163,6 +164,26 @@ def _credential_audit(cred: Credential) -> dict[str, object]:
     }
 
 
+def _ssh_public_key(kind: str, secret: str) -> str | None:
+    """An SSH key must be usable as given: no passphrase (ADR-0022, design §8.9)."""
+    if kind != "ssh_key":
+        return None
+    try:
+        return ssh.public_key(secret)
+    except ssh.SshError as exc:
+        raise ApiError(422, exc.code, str(exc)) from exc
+
+
+def _ssh_secret(kind: str, secret: str) -> str:
+    """SSH keys are kept with LF line endings, which ssh needs (design §8.9)."""
+    return ssh.normalize_key(secret) if kind == "ssh_key" else secret
+
+
+def _check_ssh_user(kind: str, username: str | None) -> None:
+    if kind == "ssh_key" and username and not ssh.valid_user(username):
+        raise unprocessable(f"invalid SSH login user {username!r} (design §8.9)")
+
+
 def _credentials_out(ctx: TeamContext, creds: list[Credential]) -> list[CredentialOut]:
     servers = ctx.db.scalars(
         select(GitServer).where(GitServer.id.in_({c.git_server_id for c in creds}))
@@ -172,6 +193,8 @@ def _credentials_out(ctx: TeamContext, creds: list[Credential]) -> list[Credenti
     for cred in creds:
         item = CredentialOut.model_validate(cred)
         item.usable = access.get(cred.git_server_id, Access.HIDDEN) >= Access.READ
+        if cred.ssh_public_key:
+            item.ssh_fingerprint = ssh.public_key_fingerprint(cred.ssh_public_key)
         out.append(item)
     return out
 
@@ -207,6 +230,12 @@ def create_credential(body: CredentialIn, ctx: Ctx, vault: VaultDep) -> Credenti
         raise unprocessable(f"the team has {level.label} access to this git server; read needed")
     if body.kind not in job_service.SUPPORTED_CREDENTIAL_KINDS:
         raise unprocessable(f"credential kind {body.kind} is not supported yet")
+    assert server is not None  # noqa: S101 - hidden servers were refused above
+    if not job_service.has_transport(server, body.kind):
+        what = "an SSH URL and host keys" if body.kind == "ssh_key" else "an HTTP(S) URL"
+        raise unprocessable(f"this credential needs {what} on the git server (design §8.9)")
+    public = _ssh_public_key(body.kind, body.secret)
+    _check_ssh_user(body.kind, body.username)
     cred = Credential(
         id=new_id(),
         team_id=ctx.team_id,
@@ -217,16 +246,18 @@ def create_credential(body: CredentialIn, ctx: Ctx, vault: VaultDep) -> Credenti
         expires_at=body.expires_at,
         expiry_reminder_enabled=body.expiry_reminder_enabled,
         reminder_days=body.reminder_days,
+        ssh_public_key=public,
     )
     if body.api_enabled:
-        assert server is not None  # noqa: S101 - hidden servers were refused above
         token = inspection_service.api_proof(
             ctx, body.inspection_id, server, body.kind, secret=body.secret
         )
         _enable_api(cred, token, body.expires_at is not None)
     asked = "expiry_reminder_enabled" in body.model_fields_set
     _check_reminder(cred, asked=body.expiry_reminder_enabled if asked else None)
-    cred.secret_ciphertext, cred.key_version = vault.encrypt(body.secret, f"credential:{cred.id}")
+    cred.secret_ciphertext, cred.key_version = vault.encrypt(
+        _ssh_secret(cred.kind, body.secret), f"credential:{cred.id}"
+    )
     ctx.db.add(cred)
     try:
         ctx.db.flush()
@@ -265,6 +296,8 @@ def update_credential(
     ctx.db.refresh(server)
     ctx.db.refresh(cred)
     before = _credential_audit(cred)
+    public = _ssh_public_key(cred.kind, body.secret) if body.secret is not None else None
+    _check_ssh_user(cred.kind, body.username)
     if cred.api_enabled and not api_capable(server.provider):
         cred.api_enabled = False  # the server lost its API (design §11.1)
     fields = body.model_dump(exclude_unset=True)
@@ -303,10 +336,11 @@ def update_credential(
         cred.reminder_days = body.reminder_days
     if body.secret is not None:
         cred.secret_ciphertext, cred.key_version = vault.encrypt(
-            body.secret, f"credential:{cred.id}"
+            _ssh_secret(cred.kind, body.secret), f"credential:{cred.id}"
         )
         cred.secret_version = Credential.secret_version + 1
         cred.status, cred.last_error = "unknown", None
+        cred.ssh_public_key = public
         reauth = True
     if reauth:
         # What failed with the old username or secret may now go through (design §9.5).

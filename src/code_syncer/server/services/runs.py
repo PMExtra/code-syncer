@@ -12,6 +12,7 @@ from sqlalchemy import Row, Select, and_, event, func, insert, or_, select, upda
 from sqlalchemy.exc import DBAPIError, IntegrityError, OperationalError
 from sqlalchemy.orm import Session
 
+from code_syncer.core import ssh
 from code_syncer.core.errors import ErrorCode
 from code_syncer.core.outcome import (
     RunStatus,
@@ -57,6 +58,7 @@ if TYPE_CHECKING:
 
 log = logging.getLogger(__name__)
 DEFAULT_TOKEN_USERNAME = "oauth2"  # noqa: S105 - a username, not a secret
+SSH_KEY = "ssh_key"
 CLAIM_PAGE = 100
 AFFINITY_WINDOW = timedelta(seconds=30)  # design §9.3
 ONLINE_WINDOW = timedelta(seconds=60)  # seen this recently: online (design §10.5)
@@ -398,6 +400,8 @@ class _ServerRow:
     zone_id: str
     default_access: str
     deleted: bool
+    ssh_url: str | None = None
+    ssh_known_hosts: str | None = None
 
 
 @dataclass
@@ -449,6 +453,8 @@ class ClaimContext:
                 row.zone_id,
                 row.default_access,
                 row.deleted_at is not None,
+                row.ssh_url,
+                row.ssh_known_hosts,
             )
             for row in db.execute(
                 select(
@@ -460,6 +466,8 @@ class ClaimContext:
                     GitServer.zone_id,
                     GitServer.default_access,
                     GitServer.deleted_at,
+                    GitServer.ssh_url,
+                    GitServer.ssh_known_hosts,
                 ).where(GitServer.id.in_(server_ids))
             )
         }
@@ -693,20 +701,42 @@ def remote_spec(
     if cred is None or cred.deleted_at is not None or cred.team_id != team_id:
         raise ValueError(f"credential of remote {remote['name']} is unavailable")
     versions[cred.id] = cred.secret_version
-    if not server.http_url:
-        raise ValueError(f"git server {server.name} has no HTTPS URL")
+    base, username, known_hosts = transport(
+        cred.kind, cred.username, server.http_url, server.ssh_url, server.ssh_known_hosts
+    )
     secret = vault.decrypt(cred.secret_ciphertext, cred.key_version, f"credential:{cred.id}")
     return RemoteSpec(
         id=remote["id"],
         role=remote["role"],
         name=remote["name"],
-        url=f"{server.http_url.rstrip('/')}/{remote['repo_path']}",
+        url=f"{base}/{remote['repo_path']}",
         provider=server.provider,
         ca_bundle=server.ca_bundle,
-        credential=CredentialSpec(
-            kind=cred.kind, username=cred.username or DEFAULT_TOKEN_USERNAME, secret=secret
-        ),
+        ssh_known_hosts=known_hosts,
+        credential=CredentialSpec(kind=cred.kind, username=username, secret=secret),
     )
+
+
+def transport(
+    kind: str,
+    username: str,
+    http_url: str | None,
+    ssh_url: str | None,
+    ssh_known_hosts: str | None,
+) -> tuple[str, str, str | None]:
+    """Base URL, login user and host keys for a credential (design §8.9, ADR-0022).
+
+    SSH keys go over SSH, every other kind over HTTP(S). A server missing the address
+    (or host keys) fails the run rather than falling back to the other transport.
+    """
+    if kind == SSH_KEY:
+        if not ssh_url or not ssh_known_hosts:
+            raise ValueError("the git server has no SSH URL or host keys")
+        address = ssh.parse_address(ssh_url)
+        return address.url(), ssh.login_user(username, address), ssh_known_hosts
+    if not http_url:
+        raise ValueError("the git server has no HTTP(S) URL")
+    return http_url.rstrip("/"), username or DEFAULT_TOKEN_USERNAME, None
 
 
 def leased_run(db: Session, worker: Worker, run_id: str, lease_token: str) -> Run:

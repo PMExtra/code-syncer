@@ -29,6 +29,8 @@ from sqlalchemy import (
 from sqlalchemy.engine import Dialect
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
+from code_syncer.core import ssh
+
 
 def new_id() -> str:
     return uuid.uuid4().hex
@@ -170,6 +172,21 @@ class GitServer(Base):
     created_at: Mapped[datetime] = _created()
     deleted_at: Mapped[datetime | None]
 
+    @property
+    def has_ca_bundle(self) -> bool:
+        return bool(self.ca_bundle)
+
+    @property
+    def ssh_host_keys(self) -> list[str]:
+        """``type SHA256:…`` of each registered host key (design §8.9)."""
+        if not self.ssh_known_hosts:
+            return []
+        try:
+            keys = ssh.parse_known_hosts(self.ssh_known_hosts)
+        except ssh.SshError:
+            return []
+        return [f"{k.type} {k.fingerprint}" for k in keys]
+
 
 class GitServerTeamAccess(Base):
     __tablename__ = "git_server_team_access"
@@ -219,6 +236,8 @@ class Credential(Base):
     key_version: Mapped[int] = mapped_column(Integer)
     # Bumped whenever the secret or username changes (design §8.8).
     secret_version: Mapped[int] = mapped_column(Integer, default=1, server_default="1")
+    # Of an ssh_key credential, derived when saved; not a secret (ADR-0022).
+    ssh_public_key: Mapped[str | None] = mapped_column(Text)
     # Whether the platform API is used with this credential (ADR-0020, design §11.1).
     api_enabled: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false())
     status: Mapped[str] = mapped_column(String(20), default="unknown")
