@@ -27,7 +27,7 @@ Code Syncer 是一个自托管的 Git 同步中继平台。它运行在能够同
 
 ## 开发
 
-需要 Python ≥ 3.15、[uv](https://docs.astral.sh/uv/) 与 `git` ≥ 2.30。
+需要 Python ≥ 3.15、[uv](https://docs.astral.sh/uv/) 与 `git` ≥ 2.32。
 工具与依赖默认使用最新的稳定版或 LTS 版本；停留在旧版本时在此注明原因
 （例如 TypeScript 停在 6.x，因为 `typescript-eslint` 尚不支持 7.x）。
 

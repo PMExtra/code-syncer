@@ -30,6 +30,7 @@
 | [ADR-0020](./0020-api-integration-per-credential.md) | 平台类型与"启用 API 集成"解耦 | 已接受 |
 | [ADR-0021](./0021-notification-delivery.md) | 通知的投递与地址白名单 | 已接受 |
 | [ADR-0022](./0022-ssh-transport.md) | SSH 传输 | 已接受 |
+| [ADR-0023](./0023-lfs-sync.md) | LFS 对象同步 | 已接受 |
 
 ## 模板
 

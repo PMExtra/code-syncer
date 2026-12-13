@@ -488,8 +488,9 @@ sequenceDiagram
   W->>Src: ls-remote
   W->>Tgt: ls-remote（每个目标）
   W->>W: 计算同步计划
-  W->>Src: fetch 计划所需的源 ref（含 LFS 对象）
+  W->>Src: fetch 计划所需的源 ref
   W->>W: 判定快进 / 非快进，应用策略
+  W->>Src: 获取缺少的 LFS 对象
   W->>Tgt: 上传 LFS 对象，push（带租约校验）
   W->>S: 上报 Ref 结果与日志
   S->>S: 写审计、更新作业健康状态、产生通知事件
@@ -547,16 +548,50 @@ sequenceDiagram
 
 ### 8.5 LFS
 
-（`REQ-EXE-05`）
+（`REQ-EXE-05`、`ADR-0023`）
 
-- Worker 主机 MUST 安装 `git-lfs`；所有 LFS 调用使用与 Git 相同的隔离环境与认证
-  （HTTPS 通过 `GIT_ASKPASS`，SSH 通过 `git-lfs-authenticate`）。
-- 对每个待推送的非删除项，确定该 ref 相对目标端已有提交新引入的历史，
-  从源端获取其中引用的全部 LFS 对象，再上传到目标端；LFS 批量接口会跳过目标端
-  已存在的对象。具体命令组合在实现阶段确定，并由集成测试覆盖。
-- LFS 对象全部上传成功后才推送对应 ref。上传失败时该 ref 记为 `LFS_ERROR`，
-  不影响其他 ref。
-- LFS 对象保存在缓存仓库中，随缓存一起可删除重建。
+- 试运行不处理 LFS。其余运行在快进判定之后、推送之前处理 LFS。
+- **找出需要的对象**：对每个目标仓库，取该目标端 ref 列表中已在缓存中的对象作为
+  排除集，对该目标全部待推送的非删除项的新 sha 执行一次
+  `git rev-list --objects --filter=combine:object:type=blob+blob:limit=1024`
+  （经标准输入给出新 sha 与 `^排除集`），只列出可能是指针的小 blob，再分批用
+  `git cat-file --batch` 读取，按 git-lfs 的规则（`lfs/pointer.go`）解析指针：
+  `version`、`oid sha256:<64 位十六进制>`、`size` 依次出现，其间可有
+  `ext-N-名称` 行，忽略首尾空白与空行。`size 0` 的指针不算需要的对象：git-lfs
+  视空对象为总是存在，既不下载也不保存。不使用 LFS 的仓库因此每个目标只多一次
+  只输出小 blob 的历史遍历，没有任何指针时不调用 `git-lfs`。
+- 排除集假定目标端已有其历史中的 LFS 对象；目标端历史中原本缺失的对象不会补传。
+- **下载**：缓存的 `lfs/objects` 中缺少对象时，先用
+  `git lfs fetch <源地址> <新 sha…>` 获取这些提交本身引用的对象（通常已足够），
+  仍有缺少时再加 `--all` 获取它们全部历史中的对象（按命令行长度分批）。下载失败
+  只记日志；之后仍缺少的对象使引入它们的项记为 `LFS_ERROR`，消息给出缺少的对象数、
+  示例对象 ID 与 git-lfs 的错误输出。源端永久缺少的对象会让这些 ref 每次都失败，
+  直到源端补上对象。
+- **上传**：每个目标仓库执行一次
+  `git lfs push --object-id <目标地址> --stdin`，上传该目标需要的全部对象（不含
+  源端缺少的对象），批量接口跳过目标端已有的对象。失败时：
+  - git-lfs 按对象报告了错误（`[oid] 消息`，从完整的错误输出中读取）时，
+    重新上传其余对象；成功则只有引入被拒对象的项记为 `LFS_ERROR`；
+  - 否则（未启用 LFS、认证失败、网络错误等）视为整个目标失败，引入任何 LFS 对象
+    的项记为 `LFS_ERROR`。
+  失败项不推送，其余项照常推送。
+- **找出引入对象的 ref**：只在失败时进行，不对每个 ref 遍历历史。一次
+  `git log --raw -m --root`（同样以新 sha 与 `^排除集` 为范围，输出写入临时文件
+  逐行读取）找出新增这些 blob 的提交，再用一次 `git for-each-ref --contains=<提交>…` 找出能到达它们的 ref；
+  指向非提交对象的 tag 单独检查。
+- **运行环境**：git-lfs 作为 `git lfs` 调用，使用与 Git 相同的隔离环境、`-c`
+  选项与认证：HTTPS 凭据经 `git credential` 由 `GIT_ASKPASS` 提供，证书使用
+  `http.sslCAInfo`；SSH 使用第 8.9 节的 `GIT_SSH_COMMAND`
+  （`git-lfs-transfer` / `git-lfs-authenticate`，未经自动测试），并关闭
+  `lfs.ssh.automultiplex`，不留下常驻的 ssh 主连接。批量接口返回的下载与上传地址
+  （如对象存储）按 git-lfs 的默认行为访问；这些地址要求认证时，git-lfs 会经
+  `GIT_ASKPASS` 取得该远程仓库的凭据，因此 LFS 服务器能把凭据引向它指定的地址。
+  只有该服务器本身能这样做，而它已持有这些凭据，作为已知限制接受。
+- **取消**：Git 进程在独立的进程组中运行，取消或超时时结束整个进程组，包括
+  git-lfs、`git-remote-https` 与 ssh 等子进程。
+- **不读取仓库内配置**：缓存仓库没有工作区，`HEAD` 指向从不创建的
+  `refs/heads/*` 分支，源仓库中的 `.lfsconfig` 不会被读取。
+- LFS 对象保存在缓存仓库的 `lfs/objects` 中，随缓存一起可删除重建。
 
 ### 8.6 本地缓存
 
@@ -750,6 +785,16 @@ stateDiagram-v2
   重试有时间上限（5 分钟），被取消的运行同样重试到上限；之后 Worker 不再续租，
   由租约过期结束该运行，避免 Server 一直拒收结果时运行永远停在 `running`。
   续租连续失败超过一个租约时长时，Worker 视为租约已失效并放弃该运行。
+- Worker 停止时（服务停止、Ctrl+C）不等待执行中的运行：结束它们的 Git 进程组并
+  上报结果（Git 进程在停止或取消期间被别处的信号终止时同样按中断处理，不按
+  Git 失败归类；自行退出的 Git 保留其结果），已推送的 ref 保留其结果，其余项与运行记为可重试的 `LEASE_EXPIRED`
+  （"worker stopped during the run"），Server 按重试策略处理；已请求取消的运行
+  则结束为 `canceled`，不重试。停止后结果上报（包括停止前已在重试的上报）最多
+  再重试 10 秒，进行中的单次请求最长等到其超时（30 秒）；仍不成功时由租约过期
+  回收，与崩溃相同。停止之后才开始的运行立即被中止。轮询探测与凭据检查的 Git
+  进程同样被结束，它们的结果不上报，由各自的租约过期处理（探测在下一个周期
+  重试）；进行中的平台 API 请求（Token 检测）不被中止，最长等到其时限，
+  停止前已得出的结果照常上报。
 - 后台循环发现租约过期后，将运行置为 `failed`（`LEASE_EXPIRED`），并进入重试流程。
 - 取消执行中的运行时，Server 只记录取消请求，运行仍为 `running`，
   并在下一次续租响应中通知 Worker。最终状态取决于之后发生的事情：
@@ -1563,7 +1608,7 @@ Server 的网络相关配置（配置方式见第 17 节）：
 | 语言 | Python ≥ 3.15，`uv` 管理依赖；离线安装包自带 Python 运行时，不依赖主机上的 Python |
 | Web 框架 | FastAPI + Pydantic |
 | 持久化 | SQLAlchemy 2 + Alembic；默认 SQLite（WAL 模式），支持 PostgreSQL |
-| Git | 系统 `git` CLI ≥ 2.30 与 `git-lfs`（Worker 主机） |
+| Git | 系统 `git` CLI ≥ 2.32（LFS 扫描使用 `rev-list --filter=object:type`；Worker 启动时检查，不满足时拒绝启动）与 `git-lfs`（Worker 主机） |
 | 部署配置 | pydantic-settings（YAML 文件与环境变量，见第 17 节） |
 | 前端 | Vue 3 + TypeScript + Vite，构建为静态 SPA，由 Server 托管 |
 | 质量门禁 | `ruff format`、`ruff check`、`mypy --strict`、`pytest`、`markdownlint`；前端 `vue-tsc`、ESLint、Vitest |
@@ -1587,8 +1632,9 @@ docs/        需求、设计、ADR
 - **单元测试**：模式匹配、计划计算、删除传播、快进判定、合并规则、策略求值、
   重试与健康状态、通知去重、权限矩阵。
 - **集成测试**：使用本地 bare 仓库作为源和目标，覆盖真实的 fetch、push、
-  `force-with-lease`、删除传播、镜像模式与 LFS；用 `git http-backend`
-  覆盖 HTTPS 认证。
+  `force-with-lease`、删除传播与镜像模式；用 `git http-backend`
+  覆盖 HTTPS 认证；LFS 由测试内的最小 LFS 服务（批量接口与基本传输）经 HTTPS
+  覆盖，SSH 上的 LFS 未经自动测试。
 - **数据库**：同一套测试分别在 SQLite 与 PostgreSQL 上运行（PostgreSQL 由
   测试环境提供，每个测试使用独立数据库）。
 - **分离部署测试**：Server 与 Worker 作为独立进程经原生 TLS 通信，同步数千个
