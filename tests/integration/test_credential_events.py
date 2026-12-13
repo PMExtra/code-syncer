@@ -1,6 +1,6 @@
 """Credential events: invalid credentials and expiry reminders.
 
-REQ-SRV-06, REQ-NTF-01, REQ-NTF-03, design §11.2, §13, UX-CRED-11.
+REQ-SRV-06, REQ-NTF-01, REQ-NTF-03, design §11.2, §13.
 """
 
 from __future__ import annotations

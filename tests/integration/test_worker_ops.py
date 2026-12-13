@@ -8,19 +8,24 @@ from __future__ import annotations
 import json
 from collections.abc import Iterator
 from datetime import datetime, timedelta
+from pathlib import Path
 from typing import Any
 
 import pytest
 from sqlalchemy import func, select, update
 
+from code_syncer.core import protocol
 from code_syncer.core.protocol import (
     PROTOCOL_HEADER,
     SUPPORTED_PROTOCOL_VERSIONS,
     RunResultReport,
 )
+from code_syncer.server import deps
 from code_syncer.server.models import NotifyState, Run, Worker, utcnow
 from code_syncer.server.services import notify_delivery as delivery
 from code_syncer.server.services import worker_ops
+from code_syncer.worker import client as worker_client
+from code_syncer.worker.agent import WorkerAgent
 from code_syncer.worker.client import WorkerClient
 from tests.integration.conftest import Platform, SyncSetup, register_git_server, remote
 from tests.integration.git_server import GitHttpServer
@@ -255,6 +260,74 @@ def test_supported_protocol_versions_req_nfr_06(p: Platform, version: int) -> No
     assert claim.status_code == 200
 
 
+def test_previous_protocol_version_runs_after_bump_req_nfr_06(
+    p: Platform,
+    git_server: GitHttpServer,
+    receiver: Receiver,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Harness for the first protocol bump (REQ-NFR-06, design §10.2).
+
+    The protocol is still v1, so "N-1 is served" is vacuous today. This simulates the
+    bump to v2 on the Server side only: the Server's notion of the current version
+    becomes 2 and it accepts {1, 2}. The Server reads the set solely through
+    ``deps.SUPPORTED_PROTOCOL_VERSIONS`` (imported by value), so that binding is the one
+    that matters; the ``protocol`` module and the worker client's ``PROTOCOL_VERSION``
+    are patched alongside so the simulated world is consistent. A worker built before
+    the bump (its client constructed while the version was 1) then runs a job end to
+    end: heartbeat, claim, lease, log, result. A v0 worker is refused with 426 and a
+    ``worker_incompatible`` event. When the real bump lands, drop the patching and
+    keep the v1 path exercised here.
+    """
+    _channel(p, receiver)
+    job, _ = _job(p, git_server)
+    _builtin_offline(p)
+    old, old_client = _worker(p, "old", [_zone(p)])  # speaks v1, the pre-bump version
+    new, _ = _worker(p, "new", [])
+    bumped = frozenset({1, 2})
+    monkeypatch.setattr(protocol, "PROTOCOL_VERSION", 2)
+    monkeypatch.setattr(protocol, "SUPPORTED_PROTOCOL_VERSIONS", bumped)
+    monkeypatch.setattr(deps, "SUPPORTED_PROTOCOL_VERSIONS", bumped)
+    monkeypatch.setattr(worker_client, "PROTOCOL_VERSION", 2)
+
+    # N: a client built after the bump speaks v2 and is served.
+    current = WorkerClient("http://testserver", new["token"], http=p.new_api().client)
+    current.heartbeat(0)
+    # N-1: the old worker runs a whole job.
+    agent = WorkerAgent(old_client, tmp_path / "old-cache")
+    old_client.heartbeat(0)
+    run_id = p.api.post(p.t(f"/jobs/{job['id']}/sync"), {}, expect=202)["run_id"]
+    (spec,) = old_client.claim(1)
+    assert spec.run_id == run_id
+    assert old_client.renew(run_id, spec.lease_token).cancel is False
+    agent.execute(spec)  # logs and reports the result
+    run = _run(p, run_id)
+    assert run["status"] == "succeeded"
+    assert (
+        git_server.refs("t1.git")["refs/heads/main"]
+        == git_server.refs("src.git")["refs/heads/main"]
+    )
+    with p.app.state.sessionmaker() as db:
+        versions = {
+            w.name: w.protocol_version
+            for w in db.scalars(select(Worker).where(Worker.name.in_(["old", "new"])))
+        }
+    assert versions == {"old": 1, "new": 2}
+    assert _sent(p, receiver) == []
+
+    # Older than N-1: refused, and the platform is told.
+    headers = {"Authorization": f"Bearer {old['token']}", PROTOCOL_HEADER: "0"}
+    response = p.new_api().client.post(
+        "/worker/v1/heartbeat", json={"version": "0.1"}, headers=headers
+    )
+    assert response.status_code == 426
+    assert response.json()["error_code"] == "PROTOCOL_UNSUPPORTED"
+    assert [(n["event"], n["worker"]) for n in _sent(p, receiver)] == [
+        ("worker_incompatible", "old")
+    ]
+
+
 def test_no_available_worker_req_exe_04(
     p: Platform, git_server: GitHttpServer, receiver: Receiver
 ) -> None:
@@ -277,11 +350,8 @@ def test_no_available_worker_req_exe_04(
     assert _run(p, run_id)["queue_reason"] == "waiting"
 
 
-def test_no_available_worker_by_zone_combination_req_exe_04(
-    p: Platform, git_server: GitHttpServer, receiver: Receiver
-) -> None:
-    """Every zone covered, but no worker covers both of a run's (design §10.5)."""
-    _channel(p, receiver, ["no_available_worker"])
+def _two_zone_job(p: Platform, git_server: GitHttpServer) -> tuple[Any, str, str]:
+    """A job whose source is in the internal zone and target in a new dmz zone."""
     _, setup = _job(p, git_server)
     internal = _zone(p)
     dmz = p.api.post("/api/v1/admin/zones", {"name": "dmz"}, expect=201)["id"]
@@ -320,6 +390,15 @@ def test_no_available_worker_by_zone_combination_req_exe_04(
         },
         expect=201,
     )["job"]
+    return both, internal, dmz
+
+
+def test_no_available_worker_by_zone_combination_req_exe_04(
+    p: Platform, git_server: GitHttpServer, receiver: Receiver
+) -> None:
+    """Every zone covered, but no worker covers both of a run's (design §10.5)."""
+    _channel(p, receiver, ["no_available_worker"])
+    both, internal, dmz = _two_zone_job(p, git_server)
     _builtin_offline(p)
     _beat(_worker(p, "in", [internal])[1])
     _beat(_worker(p, "out", [dmz])[1])
@@ -337,6 +416,35 @@ def test_no_available_worker_by_zone_combination_req_exe_04(
         line.endswith("：1 个运行") and "dmz" in line and "internal" in line
         for line in sent["lines"]
     )
+
+
+def test_two_zone_run_goes_to_covering_workers_req_exe_04(
+    p: Platform, git_server: GitHttpServer
+) -> None:
+    """A run spanning two zones is claimed only by a worker covering both of them, or by
+    one covering all zones; single-zone workers get nothing (design §10.5)."""
+    job, internal, dmz = _two_zone_job(p, git_server)
+    _builtin_offline(p)
+    _, inside = _worker(p, "in", [internal])
+    _, outside = _worker(p, "out", [dmz])
+    covering, both = _worker(p, "both", [dmz, internal])
+    first = p.api.post(p.t(f"/jobs/{job['id']}/sync"), {}, expect=202)["run_id"]
+    assert inside.claim(1) == [] and outside.claim(1) == []
+    assert _run(p, first)["status"] == "queued"
+    assert [s.run_id for s in both.claim(1)] == [first]
+    with p.app.state.sessionmaker() as db:
+        db.execute(update(Run).where(Run.id == first).values(status="succeeded"))
+        db.commit()
+
+    # The builtin worker covers all zones (no zone list of its own).
+    second = p.api.post(p.t(f"/jobs/{job['id']}/sync"), {}, expect=202)["run_id"]
+    _set_seen(p, covering["id"], None)  # so affinity does not hold the run for it
+    assert inside.claim(1) == [] and outside.claim(1) == []
+    builtin = p.agent.client
+    with p.app.state.sessionmaker() as db:
+        row = db.scalars(select(Worker).where(Worker.builtin.is_(True))).one()
+        assert row.all_zones and row.zones == []
+    assert [s.run_id for s in builtin.claim(1)] == [second]
 
 
 def test_queue_reasons_req_exe_04(p: Platform, git_server: GitHttpServer) -> None:

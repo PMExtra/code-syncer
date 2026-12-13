@@ -6,10 +6,12 @@ import gzip
 import time
 from typing import Any
 
+import pytest
 from sqlalchemy import select
 
 from code_syncer.server.models import Base
 from code_syncer.worker.client import WorkerClient
+from code_syncer.worker.executor import RunExecutor
 from tests.integration.conftest import (
     TOKEN,
     Platform,
@@ -281,3 +283,70 @@ def test_m1_lease_expiry_reclaims_and_retries(
     assert p.agent.run_once() == 1
     assert p.api.get(p.t(f"/runs/{retry['id']}"))["status"] == "succeeded"
     assert git.refs("t1.git")["refs/heads/main"] == git.refs("src.git")["refs/heads/main"]
+
+
+def test_retry_after_a_partial_failure_covers_only_the_failed_ref_req_exe_03(
+    platform: Platform, git_server: GitHttpServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """REQ-EXE-03, design §9.4: a retryable ref failure retries that ref, not the others."""
+    p, git = platform, git_server
+    for name in ("src", "t1"):
+        git.create_repo(name)
+    c1 = git.commit("src.git", "c1")
+    git.set_ref("src.git", "refs/heads/main", git.commit("src.git", "c2", c1))
+    git.set_ref("src.git", "refs/heads/dev", git.commit("src.git", "dev", c1))
+    git.commit("t1.git", "c1")
+    git.set_ref("t1.git", "refs/heads/main", c1)
+    setup = register_git_server(p, git)
+    job = p.api.post(
+        p.t("/jobs"),
+        {
+            "name": "retry-scope",
+            "remotes": [
+                remote(setup, "source", "source", "src.git"),
+                remote(setup, "t1", "target", "t1.git"),
+            ],
+            "rules": [{"source_pattern": "refs/heads/*", "non_ff": "force"}],
+        },
+        expect=201,
+    )["job"]
+    t1 = next(e["id"] for e in job["remotes"] if e["name"] == "t1")
+
+    original = RunExecutor._push
+    sneaky = git.commit("t1.git", "someone else", c1)
+    pushes = 0
+
+    def push_after_concurrent_change(self: RunExecutor, remote: Any, items: Any) -> None:
+        nonlocal pushes
+        pushes += 1
+        if pushes == 1:  # only the first run races with someone else
+            git.set_ref("t1.git", "refs/heads/main", sneaky)
+        original(self, remote, items)
+
+    monkeypatch.setattr(RunExecutor, "_push", push_after_concurrent_change)
+    run_id = p.api.post(p.t(f"/jobs/{job['id']}/sync"), {}, expect=202)["run_id"]
+    assert p.agent.run_once() == 1
+    assert p.api.get(p.t(f"/runs/{run_id}"))["status"] == "partial"
+    res = _results(p, run_id)
+    assert {k: (r["status"], r["reason_code"]) for k, r in res.items()} == {
+        (t1, "refs/heads/main"): ("failed", "TARGET_CHANGED"),
+        (t1, "refs/heads/dev"): ("success", None),
+    }
+    assert git.refs("t1.git")["refs/heads/main"] == sneaky
+
+    queued = [
+        r for r in p.api.get(p.t(f"/runs?job_id={job['id']}"))["items"] if r["status"] == "queued"
+    ]
+    assert len(queued) == 1 and queued[0]["scope"] == ["refs/heads/main"]
+    retry_id = queued[0]["id"]
+    assert [t["type"] for t in p.api.get(p.t(f"/runs/{retry_id}"))["triggers"]] == ["retry"]
+    assert p.agent.run_once() == 1
+    assert p.api.get(p.t(f"/runs/{retry_id}"))["status"] == "succeeded"
+    assert {k: r["status"] for k, r in _results(p, retry_id).items()} == {
+        (t1, "refs/heads/main"): "success"
+    }
+    src = git.refs("src.git")
+    assert git.refs("t1.git") == {
+        "refs/heads/main": src["refs/heads/main"],
+        "refs/heads/dev": src["refs/heads/dev"],
+    }

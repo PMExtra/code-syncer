@@ -205,6 +205,44 @@ def test_failures_are_told_once_then_recovery_req_ntf_01_req_ntf_03(
         assert db.scalar(select(func.count()).select_from(NotifyState)) == 0
 
 
+def test_quiet_period_holds_until_24_hours_req_ntf_03(
+    p: Platform, receiver: Receiver, git_server: GitHttpServer
+) -> None:
+    job_id = _job(p, git_server)  # the source repository does not exist yet
+    _channel(p, receiver.url)
+    assert _sync(p, job_id)["status"] == "failed"
+    assert _deliver(p) == 1
+
+    def sent_ago(hours: float) -> None:
+        with p.app.state.sessionmaker() as db:
+            db.execute(update(NotifyState).values(last_sent_at=utcnow() - timedelta(hours=hours)))
+            db.commit()
+
+    def suppressed() -> int:
+        with p.app.state.sessionmaker() as db:
+            state = db.scalar(select(NotifyState))
+            assert state is not None
+            return int(state.suppressed_count)
+
+    # 23 hours after the last message the same failure is still held back.
+    sent_ago(23)
+    _sync(p, job_id)
+    assert _deliver(p) == 0 and len(receiver.requests) == 1
+    assert suppressed() == 1
+    sent_ago(23.9)
+    _sync(p, job_id)
+    assert _deliver(p) == 0 and len(receiver.requests) == 1
+    assert suppressed() == 2
+
+    # Once the 24-hour quiet period has passed it is told again.
+    sent_ago(24.1)
+    _sync(p, job_id)
+    assert _deliver(p) == 1 and len(receiver.requests) == 2
+    assert _events(receiver)[-1] == ["run_failed"]
+    assert "又发生 2 次" in json.loads(receiver.requests[-1].body)["text"]
+    assert suppressed() == 0
+
+
 def test_forced_updates_and_deletions_are_told_req_ntf_01(
     p: Platform, receiver: Receiver, git_server: GitHttpServer
 ) -> None:

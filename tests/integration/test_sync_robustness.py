@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import threading
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -315,3 +316,42 @@ def test_stopped_worker_report_after_a_cancel_request_is_not_retried(
         assert len(queued) == retries
         for r in queued:  # out of the way of the next round
             p.api.post(p.t(f"/runs/{r['id']}/cancel"), expect=202)
+
+
+def test_running_run_is_canceled_through_its_lease_req_exe_03(
+    platform: Platform, git_server: GitHttpServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """REQ-EXE-03: canceling an executing run reaches the worker in its lease renewal;
+    the worker stops its git work and the run ends canceled, without a retry (§9.3)."""
+    p, git = platform, git_server
+    c1 = _repos(git)
+    job = _job(p, git, {"refs/heads/main": c1})
+    monkeypatch.setattr(p.settings, "lease_seconds", 3)  # the worker renews every second
+    pushing = threading.Event()
+    released = threading.Event()  # set by the cancel, never by the test
+    pushed = RunExecutor._push
+
+    def push_until_canceled(self: RunExecutor, remote: RemoteSpec, items: Any) -> None:
+        pushing.set()
+        if self.git.control.cancel.wait(15):
+            released.set()
+        pushed(self, remote, items)  # its git call sees the cancel and stops
+
+    monkeypatch.setattr(RunExecutor, "_push", push_until_canceled)
+    run_id = p.api.post(p.t(f"/jobs/{job['id']}/sync"), {}, expect=202)["run_id"]
+    ran: list[int] = []
+    worker = threading.Thread(target=lambda: ran.append(p.agent.run_once()), daemon=True)
+    worker.start()
+    try:
+        assert pushing.wait(15)
+        assert p.api.get(p.t(f"/runs/{run_id}"))["status"] == "running"
+        p.api.post(p.t(f"/runs/{run_id}/cancel"), expect=202)
+    finally:
+        worker.join(15)  # not left running into the fixtures' teardown
+    assert not worker.is_alive() and ran == [1]
+    assert released.is_set()  # the lease renewal delivered the cancel
+
+    run = p.api.get(p.t(f"/runs/{run_id}"))
+    assert (run["status"], run["error_code"]) == ("canceled", "CANCELED"), run
+    assert [r["id"] for r in p.api.get(p.t("/runs"))["items"]] == [run_id]  # no retry queued
+    assert git.refs("dst.git") == {}

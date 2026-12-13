@@ -12,7 +12,7 @@ from sqlalchemy.orm import Session
 
 from code_syncer.config import RetentionSection
 from code_syncer.core.outcome import RunStatus
-from code_syncer.core.plan import ItemStatus
+from code_syncer.core.plan import Action, ItemStatus
 from code_syncer.server.background import BackgroundLoop
 from code_syncer.server.config import Settings
 from code_syncer.server.models import (
@@ -354,3 +354,91 @@ def test_logs_are_finished_only_when_the_transaction_commits_req_aud_07(
         db.rollback()
         db.commit()
         assert finished == ["a.log.gz"]  # a rolled-back end is forgotten
+
+
+def test_ref_results_are_kept_by_their_own_outcome_req_aud_07(
+    platform: Platform, git_server: GitHttpServer
+) -> None:
+    """Failed and skipped results stay 90 days next to changed ones, which stay for
+    good; a run stays while any of its results does."""
+    p = platform
+    _, changed, unchanged, _, _ = _history(p, git_server)
+    with _db(p) as db:
+        db.execute(
+            update(RefResult)
+            .where(RefResult.run_id == changed, RefResult.target_ref == "refs/heads/a")
+            .values(status=ItemStatus.FAILED, reason_code="PUSH_REJECTED")
+        )
+        db.execute(
+            update(RefResult)
+            .where(RefResult.run_id == unchanged, RefResult.target_ref == "refs/heads/a")
+            .values(status=ItemStatus.SKIPPED, action=Action.CREATE)
+        )
+        db.commit()
+
+        def statuses(run_id: str) -> list[tuple[str, str, str]]:
+            rows = db.execute(
+                select(RefResult.target_ref, RefResult.action, RefResult.status).where(
+                    RefResult.run_id == run_id
+                )
+            )
+            return sorted((r.target_ref, r.action, r.status) for r in rows)
+
+        # Just inside 90 days: the failed and skipped results and their runs stay;
+        # only the unchanged result of the otherwise unchanged run is gone.
+        run_cleanup(db, p.settings, now=utcnow() + 89 * DAY)
+        assert statuses(changed) == [
+            ("refs/heads/a", "create", "failed"),
+            ("refs/heads/main", "create", "success"),
+        ]
+        assert statuses(unchanged) == [("refs/heads/a", "create", "skipped")]
+
+        # Past 90 days they go; the changed result and its run stay.
+        run_cleanup(db, p.settings, now=utcnow() + 91 * DAY)
+        assert statuses(changed) == [("refs/heads/main", "create", "success")]
+        assert db.get(Run, changed) is not None
+        assert db.get(Run, unchanged) is None
+
+
+def test_dry_run_results_are_kept_a_week_req_aud_07(
+    platform: Platform, git_server: GitHttpServer
+) -> None:
+    p = platform
+    job_id, _ = _job(p, git_server)
+    with _db(p) as db:
+        job = db.get(SyncJob, job_id)
+        assert job is not None
+        dry = Run(job_id=job.id, team_id=job.team_id, dry_run=True)
+        db.add(dry)
+        db.commit()
+        dry_id = dry.id
+    assert p.agent.run_once() == 1
+    with _db(p) as db:
+        assert _count(db, RefResult, RefResult.run_id == dry_id) == 2
+        assert _count(db, RefResult, RefResult.status != ItemStatus.PLANNED) == 0
+        run_cleanup(db, p.settings, now=utcnow() + 6 * DAY)
+        assert _count(db, RefResult, RefResult.run_id == dry_id) == 2
+        assert db.get(Run, dry_id) is not None
+        run_cleanup(db, p.settings, now=utcnow() + 8 * DAY)
+        assert _count(db, RefResult, RefResult.run_id == dry_id) == 0
+        assert db.get(Run, dry_id) is None
+
+
+def test_logs_and_audit_stay_just_inside_a_year_req_aud_07(
+    platform: Platform, git_server: GitHttpServer
+) -> None:
+    p = platform
+    _, changed, *_ = _history(p, git_server)
+    with _db(p) as db:
+        audit = _count(db, AuditLog)
+        assert audit > 0
+        log_path = db.get(Run, changed).log_path  # type: ignore[union-attr]
+        assert log_path is not None
+        run_cleanup(db, p.settings, now=utcnow() + 364 * DAY)
+        assert _count(db, AuditLog) == audit
+        assert db.get(Run, changed).log_path == log_path  # type: ignore[union-attr]
+    assert (p.settings.log_dir / log_path).exists()
+    with _db(p) as db:
+        run_cleanup(db, p.settings, now=utcnow() + 366 * DAY)
+        assert _count(db, AuditLog) == 0
+        assert db.get(Run, changed).log_path is None  # type: ignore[union-attr]
