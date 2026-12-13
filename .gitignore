@@ -8,6 +8,8 @@ __pycache__/
 htmlcov/
 dist/
 build/
+# Downloads cached by packaging/build.sh
+.cache/
 
 # Node
 node_modules/

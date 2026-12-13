@@ -1,0 +1,37 @@
+[Unit]
+Description=Code Syncer Worker
+After=network-online.target
+Wants=network-online.target
+Conflicts=code-syncer-all-in-one.service
+
+[Service]
+Type=simple
+User=code-syncer
+Group=code-syncer
+ExecStart=/opt/code-syncer/current/bin/code-syncer worker --config /etc/code-syncer/config.yaml
+WorkingDirectory=/var/cache/code-syncer
+CacheDirectory=code-syncer
+CacheDirectoryMode=0750
+UMask=0027
+Restart=on-failure
+RestartSec=5
+# Only the service process is told to stop: it ends its git processes itself and
+# reports the interrupted runs, which then get a short while (design §9.3).
+KillMode=mixed
+TimeoutStopSec=90
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target

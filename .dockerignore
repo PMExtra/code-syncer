@@ -1,0 +1,10 @@
+# Build context of packaging/Dockerfile: sources only.
+**/node_modules
+**/__pycache__
+.venv
+.cache
+dist
+data
+src/code_syncer/server/static
+.git
+*.pyc

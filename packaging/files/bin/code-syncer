@@ -1,0 +1,9 @@
+#!/bin/sh
+# Entry point of the Code Syncer offline package (design §18.1): the bundled
+# git-lfs first on PATH, the bundled Python in isolated mode.
+set -eu
+self=$(readlink -f "$0")
+root=$(dirname "$(dirname "$self")")
+PATH="$root/libexec:$PATH"
+export PATH
+exec "$root/python/bin/python3" -I -m code_syncer "$@"

@@ -1,0 +1,34 @@
+[Unit]
+Description=Code Syncer Server
+After=network-online.target
+Wants=network-online.target
+Conflicts=code-syncer-all-in-one.service
+
+[Service]
+Type=simple
+User=code-syncer
+Group=code-syncer
+ExecStart=/opt/code-syncer/current/bin/code-syncer server --config /etc/code-syncer/config.yaml
+WorkingDirectory=/var/lib/code-syncer
+StateDirectory=code-syncer
+StateDirectoryMode=0750
+UMask=0027
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=30
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target

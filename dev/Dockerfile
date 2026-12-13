@@ -7,6 +7,7 @@ FROM python:3.15.3-trixie
 # git-lfs and openssh-server back the LFS and SSH integration tests.
 RUN apt-get update \
     && apt-get install -y --no-install-recommends git git-lfs openssh-server openssh-client \
+        curl zstd shellcheck \
     && rm -rf /var/lib/apt/lists/*
 # The checkout is bind-mounted and may belong to another UID (Linux hosts).
 RUN git config --system --add safe.directory '*'

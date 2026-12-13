@@ -8,8 +8,10 @@ from __future__ import annotations
 
 import argparse
 import logging
+import signal
 import sys
 import threading
+from collections.abc import Callable
 from typing import TYPE_CHECKING
 
 from code_syncer import __version__
@@ -71,20 +73,61 @@ def _serving_settings(config: Config) -> Settings:
     return settings
 
 
-def _run_uvicorn(app: FastAPI, config: Config, settings: Settings) -> None:
+# uvicorn's exit status when the server could not start (uvicorn.main.STARTUP_FAILURE).
+STARTUP_FAILURE = 3
+
+
+def _run_uvicorn(
+    app: FastAPI,
+    config: Config,
+    settings: Settings,
+    before_exit: Callable[[], None] | None = None,
+) -> None:
+    """Serve until Ctrl+C or SIGTERM. ``before_exit`` runs first, while still serving:
+    the built-in Worker reports its interrupted runs to this server (design §9.3)."""
     import uvicorn
 
-    uvicorn.run(
-        app,
-        host=config.server.host,
-        port=config.server.port,
-        log_level="info",
-        # Forwarding headers are handled by ProxyHeadersMiddleware (design §12.1).
-        proxy_headers=False,
-        forwarded_allow_ips="",
-        ssl_certfile=str(settings.tls_cert) if settings.native_tls else None,
-        ssl_keyfile=str(settings.tls_key) if settings.native_tls else None,
+    exiting = threading.Event()
+
+    class Server(uvicorn.Server):
+        draining = False
+
+        def handle_exit(self, sig: int, frame: object) -> None:
+            if before_exit is None or self.draining or self.should_exit:
+                # Again while draining: stop serving now (and once more: force).
+                super().handle_exit(sig, frame)  # type: ignore[arg-type]
+                return
+            # Only flags here: this runs on the event loop's thread, which must keep
+            # serving the reports (and may be inside threading code itself).
+            self.draining = True
+            exiting.set()
+
+    server = Server(
+        uvicorn.Config(
+            app,
+            host=config.server.host,
+            port=config.server.port,
+            log_level="info",
+            # Forwarding headers are handled by ProxyHeadersMiddleware (design §12.1).
+            proxy_headers=False,
+            forwarded_allow_ips="",
+            ssl_certfile=str(settings.tls_cert) if settings.native_tls else None,
+            ssl_keyfile=str(settings.tls_key) if settings.native_tls else None,
+        )
     )
+
+    def drain(before: Callable[[], None]) -> None:
+        exiting.wait()
+        try:
+            before()
+        finally:
+            server.should_exit = True  # never force_exit: the shutdown stays graceful
+
+    if before_exit is not None:
+        threading.Thread(target=drain, args=(before_exit,), name="drain", daemon=True).start()
+    server.run()
+    if not server.started:
+        sys.exit(STARTUP_FAILURE)
 
 
 def _print_initial_admin(app: FastAPI) -> None:
@@ -139,7 +182,7 @@ def _require_git() -> None:
 def cmd_all_in_one(args: argparse.Namespace) -> int:
     from code_syncer.server.app import create_app
     from code_syncer.server.bootstrap import ensure_builtin_worker
-    from code_syncer.worker.agent import WorkerAgent
+    from code_syncer.worker.agent import STOP_REPORT_SECONDS, WorkerAgent
     from code_syncer.worker.client import WorkerClient
     from code_syncer.worker.tls import MODE_LOOPBACK_HTTP, TlsSetup, builtin_pinned
 
@@ -165,8 +208,19 @@ def cmd_all_in_one(args: argparse.Namespace) -> int:
         target=agent.run_forever, args=(stop,), name="worker", daemon=True
     )
     worker_thread.start()
+
+    def stop_worker() -> None:
+        log.info("stopping the built-in worker")
+        stop.set()
+        # Its runs end and report within STOP_REPORT_SECONDS (design §9.3).
+        worker_thread.join(timeout=STOP_REPORT_SECONDS + 5)
+        if worker_thread.is_alive():
+            log.warning("the built-in worker did not stop in time")
+        else:
+            log.info("built-in worker stopped")
+
     try:
-        _run_uvicorn(app, config, settings)
+        _run_uvicorn(app, config, settings, before_exit=stop_worker)
     finally:
         stop.set()
         worker_thread.join(timeout=10)
@@ -295,11 +349,26 @@ def main(argv: list[str] | None = None) -> int:
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
     args = build_parser().parse_args(argv)
+    service = args.command in SERVICES
+    # systemctl stop and docker stop send SIGTERM: a service stops as on Ctrl+C, so a
+    # Worker ends its runs and reports them (design §9.3) instead of dying on the spot.
+    if service and threading.current_thread() is threading.main_thread():
+        signal.signal(signal.SIGTERM, _terminate)
     try:
         return int(args.func(args))
     except ConfigError as exc:
         print(f"configuration error: {exc}", file=sys.stderr)
         return 2
+    except KeyboardInterrupt:
+        # Stopping a service is its normal end; an interrupted command has failed.
+        return 0 if service else 130
+
+
+SERVICES = ("server", "worker", "all-in-one")
+
+
+def _terminate(signum: int, frame: object) -> None:
+    raise KeyboardInterrupt
 
 
 if __name__ == "__main__":
