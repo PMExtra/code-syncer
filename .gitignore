@@ -17,3 +17,9 @@ src/code_syncer/server/static/
 
 # Local runtime data
 data/
+
+# macOS
+.DS_Store
+._*
+.AppleDouble
+.LSOverride

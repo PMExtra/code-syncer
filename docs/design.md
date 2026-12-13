@@ -1300,14 +1300,14 @@ Server 的网络相关配置（配置方式见第 17 节）：
 
 | 部分 | 选型 |
 | --- | --- |
-| 语言 | Python ≥ 3.12，`uv` 管理依赖 |
+| 语言 | Python ≥ 3.15，`uv` 管理依赖；离线安装包自带 Python 运行时，不依赖主机上的 Python |
 | Web 框架 | FastAPI + Pydantic |
 | 持久化 | SQLAlchemy 2 + Alembic；默认 SQLite（WAL 模式），支持 PostgreSQL |
 | Git | 系统 `git` CLI ≥ 2.30 与 `git-lfs`（Worker 主机） |
 | 部署配置 | pydantic-settings（YAML 文件与环境变量，见第 17 节） |
 | 前端 | Vue 3 + TypeScript + Vite，构建为静态 SPA，由 Server 托管 |
 | 质量门禁 | `ruff format`、`ruff check`、`mypy --strict`、`pytest`、`markdownlint`；前端 `vue-tsc`、ESLint、Vitest |
-| 交付 | 容器镜像；离线安装包（wheel 与依赖、前端静态资源） |
+| 交付 | 容器镜像；离线安装包（Python 运行时、wheel 与依赖、前端静态资源） |
 
 ```text
 src/code_syncer/

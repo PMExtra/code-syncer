@@ -23,7 +23,7 @@ def verify_password(password_hash: str | None, password: str) -> bool:
         return False
     try:
         return bool(_hasher.verify(password_hash, password))
-    except (VerificationError, InvalidHashError):
+    except VerificationError, InvalidHashError:
         return False
 
 

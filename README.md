@@ -27,7 +27,31 @@ Code Syncer 是一个自托管的 Git 同步中继平台。它运行在能够同
 
 ## 开发
 
-需要 Python ≥ 3.12、[uv](https://docs.astral.sh/uv/) 与 `git` ≥ 2.30。
+需要 Python ≥ 3.15、[uv](https://docs.astral.sh/uv/) 与 `git` ≥ 2.30。
+工具与依赖默认使用最新的稳定版或 LTS 版本；停留在旧版本时在此注明原因
+（例如 TypeScript 停在 6.x，因为 `typescript-eslint` 尚不支持 7.x）。
+
+### 在容器中开发
+
+宿主机不需要安装 Python、Node 或 PostgreSQL。`dev/Dockerfile` 提供开发与测试环境
+（Python、uv、Node.js LTS、git、git-lfs、OpenSSH），只挂载仓库目录：
+
+```sh
+docker build -t code-syncer-dev dev/
+docker network create code-syncer-net
+docker run -d --name code-syncer-pg --network code-syncer-net \
+  -e POSTGRES_USER=test -e POSTGRES_PASSWORD=test \
+  -p 127.0.0.1:55432:5432 postgres:19.0
+docker run -d --init --name code-syncer-dev --network code-syncer-net \
+  -v "$PWD:$PWD" -w "$PWD" code-syncer-dev sleep infinity
+docker exec code-syncer-dev uv sync
+```
+
+之后的命令都在容器内执行，例如 `docker exec code-syncer-dev uv run pytest`。
+虚拟环境位于容器内的 `/opt/venv`；容器内访问 PostgreSQL 的地址是
+`code-syncer-pg:5432`。
+
+### 测试与检查
 
 ```sh
 uv sync
@@ -40,8 +64,14 @@ uv run ruff check src tests && uv run mypy
 
 ```sh
 docker run -d --name code-syncer-pg -e POSTGRES_USER=test -e POSTGRES_PASSWORD=test \
-  -p 127.0.0.1:55432:5432 postgres:17-alpine
+  -p 127.0.0.1:55432:5432 postgres:19.0
 TEST_DATABASE_URL=postgresql+psycopg://test:test@127.0.0.1:55432/postgres uv run pytest
+```
+
+Markdown 检查：
+
+```sh
+npx --yes markdownlint-cli2@0.24.2 "**/*.md"
 ```
 
 一体化启动（主密钥为 32 字节随机数的 base64）：
@@ -55,7 +85,7 @@ uv run code-syncer all-in-one --data-dir ./data --port 8080
 
 ### Web 界面
 
-前端源码在 `web/`，需要 Node.js ≥ 20。构建产物写入
+前端源码在 `web/`，需要 Node.js ≥ 26（LTS）。构建产物写入
 `src/code_syncer/server/static/`，由 Server 在根路径提供；构建 wheel 前须先构建前端。
 
 ```sh

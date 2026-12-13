@@ -361,7 +361,7 @@ class ClaimContext:
         for revision in revisions.values():
             try:
                 server_ids |= _server_ids(revision.snapshot)
-            except (KeyError, TypeError):
+            except KeyError, TypeError:
                 continue  # a malformed snapshot fails its own candidate, not the page
         servers = {
             row.id: _ServerRow(
