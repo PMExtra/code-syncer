@@ -655,8 +655,8 @@ stateDiagram-v2
 1. 作业已停用：手动触发返回 `409`；其他触发只记录日志并忽略。
 2. 作业已有 `queued` 运行：合并到该运行。范围取并集，其中全量范围吸收任何
    ref 范围；追加一条 `RunTrigger`。手动触发与配置变更触发（第 9.5 节，`config`）都有人在
-   等结果，同时清除该运行的 `not_before`，使等待退避的重试立即执行；其他触发
-   保留原有的退避时间。
+   等结果，`not_before` 尚未到达时改为当前时间，使等待退避的重试立即执行；其他
+   触发保留原有的退避时间。
 3. 否则新建 `queued` 运行。
 
 正在执行的运行不参与合并。合并前先锁定排队运行，
@@ -681,8 +681,11 @@ stateDiagram-v2
 - 运行在领取前重新读取作业的当前配置版本，候选读出之后才保存的配置
   同样从这次运行开始生效。
 - 选中后对配置版本重新求值策略（第 5.3 节），不通过的运行结束为 `POLICY_DENIED`。
-- **亲和**：`preferred_worker_id` 指向其他在线 Worker 的运行，只有在等待超过
-  亲和窗口（默认 30 秒）后，当前 Worker 才能领取。
+- **亲和**：新建运行时，`preferred_worker_id` 取该作业最近一次被领取的运行所在
+  的 Worker；该运行因租约过期结束时不设置。亲和窗口从运行可领取时算起：取
+  `not_before`（或创建时间）与同作业上一运行结束时间中较晚者。领取时只读计算，
+  运行结束时不改写排队中的运行。指向其他在线且 `active` 的 Worker 的运行，只有在可领取后等待超过
+  亲和窗口（30 秒）后，当前 Worker 才能领取。
 - 领取后状态改为 `running`，绑定 `config_revision_id = current_revision_id`，
   并生成不可预测的 `lease_token` 和 `lease_expires_at`（默认 90 秒，可配置，见第 17.4 节）。
 - Worker 每 30 秒续租；续租、上报日志、上报结果都 MUST 携带 `lease_token`。
@@ -876,6 +879,35 @@ stateDiagram-v2
 - 是否试运行、超时与租约参数。
 
 凭据只在 TLS 通道中下发，Worker 只在内存中持有，运行结束即丢弃。
+
+### 10.5 Worker 运维
+
+（`REQ-EXE-04`、`REQ-NTF-01`、`REQ-NFR-06`）
+
+- 在线：已启用（`active` 或 `paused`）且最近 60 秒内访问过 Server（第 11.1 节）。
+- 平台事件发给平台渠道（第 13.3 节），按第 13.2 节去重：
+  - `worker_incompatible`：协议版本不受支持的请求先按 Token 认出 Worker，
+    再返回 `426`；认出时产生该事件，故障特征为请求的协议版本。认不出的请求
+    只返回 `426`。被拒绝的请求不算访问过 Server；该 Worker 之后以受支持的版本
+    访问，或被停用、删除时，状态在下一次检查中清除，不通知。已有该状态的 Worker
+    不再产生 `worker_offline`。
+  - `worker_offline`：后台循环每分钟检查，已启用、访问过 Server 且超过
+    5 分钟没有访问的 Worker 产生该事件（故障特征为"离线"）。内置 Worker 随
+    Server 进程启停，不检查。Worker 再次访问 Server 时产生 `worker_recovered`
+    并清除状态；被停用或删除的 Worker 清除状态，不通知。
+  - `no_available_worker`：同一检查中，可领取（`not_before` 已过）且已等待超过
+    10 分钟的排队运行，若没有在线且 `active` 的 Worker 覆盖其全部区域，汇总为
+    一条平台事件（故障特征为这些运行所需的区域组合的摘要），按区域组合列出等待的
+    运行数。
+    情况消失时清除状态，不单独通知（Worker 恢复时已有 `worker_recovered`）。
+  - 这些时限（5 分钟、10 分钟）在 M3 中不可配置。
+- 排队原因：读取排队中的运行时计算 `queue_reason`，界面据此提示
+  （`REQ-EXE-04`）：
+  - `scheduled`：`not_before` 未到（重试退避或延迟触发）；
+  - `job_busy`：同一作业有执行中的运行；
+  - `no_worker`：没有在线且 `active` 的 Worker 覆盖作业的全部区域；
+  - `waiting`：有可用的 Worker，等待其空出容量或亲和窗口结束。
+  只按领取条件中可以低成本判断的几项给出，不保证与下一次领取的结果一致。
 
 ## 11. 凭据检测与轮转
 
@@ -1160,7 +1192,10 @@ Server 的网络相关配置（配置方式见第 17 节）：
 | `credential_invalid` | 故障 | 凭据 | 运行、探测或检测把凭据标记为 `invalid`（第 8.8、11.1 节） |
 | `credential_expiring` | 故障 | 凭据 | 凭据即将到期或已过期（第 11.2 节） |
 | 轮转失败、轮转结果未知 | 故障 | 凭据 | 随自动轮转（`REQ-SRV-07`，P1）实现 |
-| `worker_offline` 等 | 故障 | Worker | 见第 10 节（平台事件，Worker 运维切片实现） |
+| `worker_offline` | 故障 | Worker | 平台事件，见第 10.5 节 |
+| `worker_recovered` | 恢复 | Worker | 平台事件：离线的 Worker 恢复联系 |
+| `worker_incompatible` | 故障 | Worker | 平台事件：协议版本过旧被拒绝（第 10.2 节） |
+| `no_available_worker` | 故障 | 平台 | 平台事件：运行长时间等不到可用 Worker（第 10.5 节） |
 
 - 事件在产生它的事务中生成：运行结束（`complete`）时判断，与运行结果一同提交。
 - 一次运行最多产生一条 `run_failed` 或 `run_recovered`，以及每种变更事件各一条
@@ -1220,6 +1255,9 @@ Server 的网络相关配置（配置方式见第 17 节）：
   订阅匹配的事件。删除作业不删除订阅，界面显示该作业已删除。
 - 凭据事件不属于某个作业，只发给全团队订阅；指定作业的订阅选择凭据事件时
   返回 `422`。
+- 平台渠道（`team_id` 为空）由平台管理员在 `/admin/notify-channels` 管理，
+  接口与团队渠道一致；订阅只能是全局的（不指定作业），事件只能是平台事件。
+  平台事件只发给平台渠道，团队渠道收不到。
 - 地址须满足 `ADR-0021` 的约束；白名单在保存渠道与每次发送时检查。
 
 ### 13.4 投递
@@ -1384,7 +1422,7 @@ Server 的网络相关配置（配置方式见第 17 节）：
 | 运行 | `/teams/{team}/runs`、`/runs/{id}`、`/runs/{id}/results`（游标分页）、`/runs/{id}/log`、`POST /runs/{id}/cancel` |
 | Ref 状态 | `/teams/{team}/jobs/{id}/refs`（游标分页，可按目标仓库与结论筛选） |
 | 审计 | `/teams/{team}/changes`（变更历史，游标分页）、`/teams/{team}/audit-logs` |
-| 通知 | `/teams/{team}/notify-channels`（订阅随渠道读写；`POST /notify-channels/{id}/test` 发送测试消息）、`/admin/notify-settings`（地址白名单） |
+| 通知 | `/teams/{team}/notify-channels`（订阅随渠道读写；`POST /notify-channels/{id}/test` 发送测试消息）、`/admin/notify-channels`（平台渠道，接口相同）、`/admin/notify-settings`（地址白名单） |
 | Webhook 接收 | `POST /hooks/{provider}/{public_id}`（不在 `/api/v1` 下） |
 | Worker | `/worker/v1/*`（见第 10 节） |
 
@@ -1450,7 +1488,8 @@ Server 的网络相关配置（配置方式见第 17 节）：
 - 通知（`REQ-NTF-02`、`REQ-NTF-03`）：团队的"通知"页面列出渠道及其最近投递结果，
   维护者可以新建、修改、停用、删除渠道，编辑订阅（全团队或指定作业 + 事件），
   并发送测试消息；渠道的地址与密钥只在填写时可见。平台管理中的"通知设置"维护
-  地址白名单。
+  地址白名单与平台渠道。
+- 排队中的运行显示排队原因（第 10.5 节）。
 - 平台管理（`REQ-UI-01`、`REQ-TEAM-02`）在 `/admin` 下，只对平台管理员显示：
   团队与成员、用户、网络区域与流向策略、Git 服务器与团队访问级别、Worker、
   全部运行的状态与全部操作审计。初始密码、重置的密码与 Worker Token
