@@ -128,7 +128,7 @@ onMounted(load);
         </template>
       </el-table-column>
       <el-table-column :label="t('admin.workers.zones')" min-width="160">
-        <template #default="{ row }">{{ zonesText(row) }}</template>
+        <template #default="{ row }">{{ zonesText(row as Worker) }}</template>
       </el-table-column>
       <el-table-column :label="t('admin.workers.concurrency')" prop="max_concurrency" width="90" />
       <el-table-column :label="t('admin.workers.lastSeen')" width="170">
@@ -142,9 +142,9 @@ onMounted(load);
       </el-table-column>
       <el-table-column :label="t('jobEdit.actions')" width="270" fixed="right">
         <template #default="{ row }">
-          <el-button size="small" text type="primary" @click="openForm(row)">{{ t("app.edit") }}</el-button>
-          <el-button v-if="!row.builtin" size="small" text type="primary" @click="rotate(row)">{{ t("admin.workers.rotate") }}</el-button>
-          <el-button v-if="!row.builtin" size="small" text type="danger" @click="remove(row)">{{ t("app.delete") }}</el-button>
+          <el-button size="small" text type="primary" @click="openForm(row as Worker)">{{ t("app.edit") }}</el-button>
+          <el-button v-if="!row.builtin" size="small" text type="primary" @click="rotate(row as Worker)">{{ t("admin.workers.rotate") }}</el-button>
+          <el-button v-if="!row.builtin" size="small" text type="danger" @click="remove(row as Worker)">{{ t("app.delete") }}</el-button>
         </template>
       </el-table-column>
     </el-table>

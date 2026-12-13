@@ -82,7 +82,7 @@ onMounted(async () => {
         <template #default="{ row }">{{ dateTime(row.created_at) }}</template>
       </el-table-column>
       <el-table-column :label="t('revisions.createdBy')" min-width="140">
-        <template #default="{ row }">{{ author(row) }}</template>
+        <template #default="{ row }">{{ author(row as Revision) }}</template>
       </el-table-column>
       <el-table-column :label="t('revisions.hash')" width="120">
         <template #default="{ row }"><span class="mono">{{ row.content_hash.slice(0, 10) }}</span></template>

@@ -125,9 +125,9 @@ onMounted(load);
       </el-table-column>
       <el-table-column :label="t('jobEdit.actions')" width="230" fixed="right">
         <template #default="{ row }">
-          <el-button size="small" text type="primary" @click="openForm(row)">{{ t("app.edit") }}</el-button>
-          <el-button size="small" text type="primary" :disabled="row.id === session.me?.user.id" @click="reset(row)">{{ t("admin.users.reset") }}</el-button>
-          <el-button size="small" text type="danger" :disabled="row.id === session.me?.user.id" @click="remove(row)">
+          <el-button size="small" text type="primary" @click="openForm(row as User)">{{ t("app.edit") }}</el-button>
+          <el-button size="small" text type="primary" :disabled="row.id === session.me?.user.id" @click="reset(row as User)">{{ t("admin.users.reset") }}</el-button>
+          <el-button size="small" text type="danger" :disabled="row.id === session.me?.user.id" @click="remove(row as User)">
             {{ t("app.delete") }}
           </el-button>
         </template>

@@ -155,9 +155,9 @@ onMounted(load);
       </el-table-column>
       <el-table-column :label="t('jobEdit.actions')" width="230" fixed="right">
         <template #default="{ row }">
-          <el-button size="small" text type="primary" @click="openAccess(row)">{{ t("admin.servers.teamAccess") }}</el-button>
-          <el-button size="small" text type="primary" @click="openForm(row)">{{ t("app.edit") }}</el-button>
-          <el-button size="small" text type="danger" @click="remove(row)">{{ t("app.delete") }}</el-button>
+          <el-button size="small" text type="primary" @click="openAccess(row as GitServer)">{{ t("admin.servers.teamAccess") }}</el-button>
+          <el-button size="small" text type="primary" @click="openForm(row as GitServer)">{{ t("app.edit") }}</el-button>
+          <el-button size="small" text type="danger" @click="remove(row as GitServer)">{{ t("app.delete") }}</el-button>
         </template>
       </el-table-column>
     </el-table>
@@ -224,7 +224,7 @@ onMounted(load);
         </el-table-column>
         <el-table-column width="110">
           <template #default="{ row }">
-            <el-button size="small" text type="danger" @click="removeAccess(row)">{{ t("admin.servers.useDefault") }}</el-button>
+            <el-button size="small" text type="danger" @click="removeAccess(row as TeamAccess)">{{ t("admin.servers.useDefault") }}</el-button>
           </template>
         </el-table-column>
       </el-table>

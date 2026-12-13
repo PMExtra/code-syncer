@@ -214,7 +214,7 @@ onMounted(load);
           </el-table-column>
           <el-table-column :label="t('job.remote.role')" width="110">
             <template #default="{ row }">
-              <el-select v-model="row.role" size="small" @change="onRoleChange(row)">
+              <el-select v-model="row.role" size="small" @change="onRoleChange(row as RemoteDraft)">
                 <el-option :label="t('enums.role.source')" value="source" />
                 <el-option :label="t('enums.role.target')" value="target" />
               </el-select>
@@ -227,7 +227,7 @@ onMounted(load);
                 :servers="servers"
                 :need="row.role === 'target' ? 'write' : 'read'"
                 size="small"
-                @change="onServerChange(row)"
+                @change="onServerChange(row as RemoteDraft)"
               />
             </template>
           </el-table-column>
@@ -257,13 +257,13 @@ onMounted(load);
               <el-button
                 size="small"
                 :disabled="!row.credential_id || !row.repo_path.trim()"
-                :loading="test.running.value && testing === testSubject(row)"
-                @click="testRemote(row)"
+                :loading="test.running.value && testing === testSubject(row as RemoteDraft)"
+                @click="testRemote(row as RemoteDraft)"
               >
                 {{ t("jobEdit.test") }}
               </el-button>
               <el-button size="small" type="danger" text @click="removeRemote($index)">{{ t("app.remove") }}</el-button>
-              <div v-if="testText(row)" :class="testText(row)?.ok ? 'ok' : 'bad'">{{ testText(row)?.text }}</div>
+              <div v-if="testText(row as RemoteDraft)" :class="testText(row as RemoteDraft)?.ok ? 'ok' : 'bad'">{{ testText(row as RemoteDraft)?.text }}</div>
             </template>
           </el-table-column>
         </el-table>

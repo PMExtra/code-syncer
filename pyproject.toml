@@ -40,7 +40,11 @@ build-backend = "hatchling.build"
 [tool.hatch.build.targets.wheel]
 packages = ["src/code_syncer"]
 # The built Web interface is not in git (design §15.1): build it before the wheel.
-artifacts = ["src/code_syncer/server/static/**"]
+# .vite/ is build metadata read by web/scripts/check-bundle.mjs; the Server does not use it.
+artifacts = [
+    "src/code_syncer/server/static/**",
+    "!src/code_syncer/server/static/.vite/**",
+]
 
 [tool.ruff]
 line-length = 100

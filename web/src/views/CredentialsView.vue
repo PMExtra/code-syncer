@@ -130,9 +130,9 @@ onMounted(load);
       </el-table-column>
       <el-table-column v-if="session.can('maintainer')" :label="t('jobEdit.actions')" width="180" fixed="right">
         <template #default="{ row }">
-          <el-button size="small" text type="primary" :disabled="!row.usable" @click="openTest(row)">{{ t("credentials.test") }}</el-button>
-          <el-button size="small" text type="primary" @click="editing = row">{{ t("app.edit") }}</el-button>
-          <el-button size="small" text type="danger" @click="remove(row)">{{ t("app.delete") }}</el-button>
+          <el-button size="small" text type="primary" :disabled="!row.usable" @click="openTest(row as Credential)">{{ t("credentials.test") }}</el-button>
+          <el-button size="small" text type="primary" @click="editing = row as Credential">{{ t("app.edit") }}</el-button>
+          <el-button size="small" text type="danger" @click="remove(row as Credential)">{{ t("app.delete") }}</el-button>
         </template>
       </el-table-column>
     </el-table>

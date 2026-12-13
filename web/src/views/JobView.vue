@@ -7,15 +7,18 @@ import { RouterLink, useRoute, useRouter } from "vue-router";
 import { ApiError } from "@/api/client";
 import { api } from "@/api/endpoints";
 import type { Job } from "@/api/types";
-import RevisionHistory from "@/components/RevisionHistory.vue";
 import RunTable from "@/components/RunTable.vue";
 import StatusTag from "@/components/StatusTag.vue";
-import WebhookPanel from "@/components/WebhookPanel.vue";
 import { usePaged } from "@/composables/paged";
 import type { NameLookup } from "@/diff";
 import { dateTime, duration, shortSha } from "@/format";
 import { codeText, errorText } from "@/i18n";
+import { lazyComponent } from "@/lazy";
 import { useSession } from "@/stores/session";
+
+// Tabs that most visits never open load on demand (REQ-UI-01, design §15.1).
+const RevisionHistory = lazyComponent(() => import("@/components/RevisionHistory.vue"));
+const WebhookPanel = lazyComponent(() => import("@/components/WebhookPanel.vue"));
 
 const { t } = useI18n();
 const route = useRoute();

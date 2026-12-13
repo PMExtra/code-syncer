@@ -88,7 +88,7 @@ onMounted(load);
         <template #default="{ row }">{{ row.current_revision ?? "" }}</template>
       </el-table-column>
       <el-table-column :label="t('overview.triggers')" width="130">
-        <template #default="{ row }">{{ triggers(row) }}</template>
+        <template #default="{ row }">{{ triggers(row as Job) }}</template>
       </el-table-column>
       <el-table-column :label="t('overview.lastProbe')" min-width="200">
         <template #default="{ row }">

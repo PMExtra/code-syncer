@@ -109,7 +109,7 @@ onMounted(load);
             v-if="session.can('owner')"
             :model-value="row.role"
             size="small"
-            @update:model-value="(role: Role) => setRole(row, role)"
+            @update:model-value="(role: Role) => setRole(row as Member, role)"
           >
             <el-option v-for="r in ROLES" :key="r" :label="t(`enums.role.${r}`)" :value="r" />
           </el-select>
@@ -118,7 +118,7 @@ onMounted(load);
       </el-table-column>
       <el-table-column v-if="session.can('owner')" :label="t('jobEdit.actions')" width="120">
         <template #default="{ row }">
-          <el-button size="small" text type="danger" @click="remove(row)">{{ t("app.remove") }}</el-button>
+          <el-button size="small" text type="danger" @click="remove(row as Member)">{{ t("app.remove") }}</el-button>
         </template>
       </el-table-column>
     </el-table>

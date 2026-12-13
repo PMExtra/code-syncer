@@ -12,7 +12,10 @@
     "edit": "编辑",
     "delete": "删除",
     "confirm": "请确认",
-    "close": "关闭"
+    "close": "关闭",
+    "loadFailed": "页面加载失败，系统可能已经升级。请刷新页面。",
+    "reload": "刷新",
+    "reloaded": "页面已重新加载，请重新打开刚才的页面。"
   },
   "nav": {
     "overview": "总览",

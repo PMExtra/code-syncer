@@ -95,6 +95,12 @@ npm run lint && npm run typecheck && npm test
 npm run build
 ```
 
+`npm run build` 最后运行 `scripts/check-bundle.mjs`：首次访问的页面加载了团队配置
+或平台管理的代码，或者体积超过上限时构建失败（见技术设计 §15.1）。
+`src/components.d.ts` 由构建插件生成，用于模板中 Element Plus 组件的类型检查，
+需要随代码提交；用到新的组件时，构建后它会出现变更。因此 `npm run build` 先构建、
+再做类型检查；检查失败时 `static/` 中留下的产物不能用于打包。
+
 开发时可以运行 `npm run dev`，它把 `/api` 代理到 `http://127.0.0.1:8000`
 （用 `CODE_SYNCER_DEV_BACKEND` 修改）。
 

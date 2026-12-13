@@ -86,8 +86,8 @@ onMounted(load);
       <el-table-column :label="t('admin.zones.description')" prop="description" min-width="240" />
       <el-table-column :label="t('jobEdit.actions')" width="160" fixed="right">
         <template #default="{ row }">
-          <el-button size="small" text type="primary" @click="openForm(row)">{{ t("app.edit") }}</el-button>
-          <el-button size="small" text type="danger" @click="remove(row)">{{ t("app.delete") }}</el-button>
+          <el-button size="small" text type="primary" @click="openForm(row as Zone)">{{ t("app.edit") }}</el-button>
+          <el-button size="small" text type="danger" @click="remove(row as Zone)">{{ t("app.delete") }}</el-button>
         </template>
       </el-table-column>
     </el-table>
@@ -102,7 +102,7 @@ onMounted(load);
             :model-value="flowCell(policies, source.id, target.id).policy ?? DEFAULT"
             size="small"
             :class="flowCell(policies, source.id, target.id).effective"
-            @update:model-value="(v: string) => setFlow(source, target, v)"
+            @update:model-value="(v: string) => setFlow(source as Zone, target, v)"
           >
             <el-option
               :value="DEFAULT"

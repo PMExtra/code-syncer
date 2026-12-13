@@ -129,9 +129,9 @@ onMounted(load);
       </el-table-column>
       <el-table-column :label="t('jobEdit.actions')" width="220" fixed="right">
         <template #default="{ row }">
-          <el-button size="small" text type="primary" @click="openMembers(row)">{{ t("admin.teams.members") }}</el-button>
-          <el-button size="small" text type="primary" @click="openForm(row)">{{ t("admin.rename") }}</el-button>
-          <el-button size="small" text type="danger" @click="remove(row)">{{ t("app.delete") }}</el-button>
+          <el-button size="small" text type="primary" @click="openMembers(row as Team)">{{ t("admin.teams.members") }}</el-button>
+          <el-button size="small" text type="primary" @click="openForm(row as Team)">{{ t("admin.rename") }}</el-button>
+          <el-button size="small" text type="danger" @click="remove(row as Team)">{{ t("app.delete") }}</el-button>
         </template>
       </el-table-column>
     </el-table>
@@ -160,14 +160,14 @@ onMounted(load);
         <el-table-column :label="t('members.username')" prop="username" />
         <el-table-column :label="t('members.role')" width="150">
           <template #default="{ row }">
-            <el-select :model-value="row.role" size="small" @update:model-value="(role: Role) => setRole(row, role)">
+            <el-select :model-value="row.role" size="small" @update:model-value="(role: Role) => setRole(row as Member, role)">
               <el-option v-for="r in ROLES" :key="r" :label="t(`enums.role.${r}`)" :value="r" />
             </el-select>
           </template>
         </el-table-column>
         <el-table-column width="80">
           <template #default="{ row }">
-            <el-button size="small" text type="danger" @click="removeMember(row)">{{ t("app.remove") }}</el-button>
+            <el-button size="small" text type="danger" @click="removeMember(row as Member)">{{ t("app.remove") }}</el-button>
           </template>
         </el-table-column>
       </el-table>
