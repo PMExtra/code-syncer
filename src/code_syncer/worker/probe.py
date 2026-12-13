@@ -6,6 +6,7 @@ A probe never touches the cache repository or a target (design §9.5).
 from __future__ import annotations
 
 import logging
+import threading
 import time
 
 from code_syncer.core.errors import ErrorCode
@@ -18,9 +19,12 @@ log = logging.getLogger(__name__)
 PROBE_TIME_SHARE = 0.75
 
 
-def run_probe(spec: ProbeSpec) -> ProbeReport:
+def run_probe(spec: ProbeSpec, cancel: threading.Event | None = None) -> ProbeReport:
+    """``cancel`` ends the probe's git early (a stopping worker)."""
     secret = spec.source.credential.secret
-    control = Control(deadline=time.monotonic() + spec.lease_seconds * PROBE_TIME_SHARE)
+    control = Control(
+        time.monotonic() + spec.lease_seconds * PROBE_TIME_SHARE, cancel or threading.Event()
+    )
     report = ProbeReport(lease_token=spec.lease_token, revision=spec.revision)
     try:
         git = GitSession(
@@ -36,7 +40,7 @@ def run_probe(spec: ProbeSpec) -> ProbeReport:
     except GitError as exc:
         report.error_code = exc.code
         report.error_message = exc.message
-    except Canceled:  # nothing cancels a probe today; keep the report well-formed
+    except Canceled:  # the worker is stopping and drops the report; keep it well-formed
         report.error_code = ErrorCode.CANCELED
         report.error_message = "probe canceled"
     except Exception as exc:  # git missing, scratch space gone: report, don't vanish

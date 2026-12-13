@@ -126,6 +126,16 @@ def _builtin_worker_host(bind_host: str) -> str:
     return f"[{host}]" if ":" in host else host
 
 
+def _require_git() -> None:
+    """A worker without a usable git fails every run: refuse to start instead."""
+    from code_syncer.core.net import ConfigError
+    from code_syncer.worker.git import git_version_problem
+
+    problem = git_version_problem()
+    if problem is not None:
+        raise ConfigError(problem)
+
+
 def cmd_all_in_one(args: argparse.Namespace) -> int:
     from code_syncer.server.app import create_app
     from code_syncer.server.bootstrap import ensure_builtin_worker
@@ -134,6 +144,7 @@ def cmd_all_in_one(args: argparse.Namespace) -> int:
     from code_syncer.worker.tls import MODE_LOOPBACK_HTTP, TlsSetup, builtin_pinned
 
     config = _config(args, SERVER_FLAGS)
+    _require_git()
     settings = _serving_settings(config)
     app = create_app(settings)
     _print_initial_admin(app)
@@ -169,6 +180,7 @@ def cmd_worker(args: argparse.Namespace) -> int:
     from code_syncer.worker.client import WorkerClient
     from code_syncer.worker.tls import worker_tls
 
+    _require_git()
     worker = _config(args, WORKER_FLAGS).worker
     if not worker.server_url:
         raise ConfigError("worker.server_url is required (--server-url)")

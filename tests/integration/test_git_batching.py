@@ -21,6 +21,7 @@ def commands(monkeypatch: pytest.MonkeyPatch) -> Counter[str]:
 
     def run(self: GitSession, args: Any, **kwargs: Any) -> Any:
         seen[str(args[0])] += 1
+        seen[" ".join(map(str, args[:2]))] += 1
         return original(self, args, **kwargs)
 
     monkeypatch.setattr(GitSession, "run", run)
@@ -100,8 +101,10 @@ def test_fast_forward_checks_are_shared_across_targets(
     run_id = p.api.post(p.t(f"/jobs/{job}/sync"), {}, expect=202)["run_id"]
     commands.clear()
     assert p.agent.run_once() == 1
-    assert commands["cat-file"] == 1
+    assert commands["cat-file --batch-check=%(objecttype)"] == 1
     assert commands["merge-base"] == 1  # (c1, c2), shared by four items
+    # Without LFS objects, the LFS scan is one history walk per target (design §8.5).
+    assert commands["rev-list"] == 2 and commands["lfs"] == 0
     items = p.api.get(p.t(f"/runs/{run_id}/results"))["items"]
     outcome = {r["target_ref"]: r["status"] for r in items}
     assert outcome == {

@@ -7,6 +7,7 @@ import logging
 import os
 import shutil
 from collections.abc import Iterable
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -28,7 +29,14 @@ from code_syncer.core.protocol import (
 )
 from code_syncer.core.refs import is_valid_ref_name
 from code_syncer.core.rules import Rule, make_rule
-from code_syncer.worker.git import Canceled, GitError, GitSession, is_plain_http
+from code_syncer.worker.git import (
+    Canceled,
+    GitError,
+    GitSession,
+    arg_batches,
+    is_plain_http,
+)
+from code_syncer.worker.lfs import LfsObject, LfsScanner, failed_objects
 
 log = logging.getLogger(__name__)
 
@@ -109,6 +117,20 @@ def parse_porcelain(output: str) -> dict[str, tuple[str, str]]:
         _, _, dst = parts[1].partition(":")
         results[dst] = (parts[0], parts[2])
     return results
+
+
+@dataclass
+class _LfsPlan:
+    """One target's refs that bring LFS objects, and those objects by pointer blob."""
+
+    remote: RemoteSpec
+    items: list[PlanItem]
+    news: list[str]
+    exclude: list[str]
+    pointers: dict[str, LfsObject]
+
+    def blobs_of(self, objects: set[LfsObject]) -> set[str]:
+        return {blob for blob, obj in self.pointers.items() if obj in objects}
 
 
 class RunExecutor:
@@ -273,6 +295,106 @@ class RunExecutor:
                 else:
                     i.fail(ErrorCode.PUSH_REJECTED, summary)
 
+    def _lfs(self, target_refs: dict[str, dict[str, str]]) -> None:
+        """Move the LFS objects pushed refs introduce; failing refs are not pushed (§8.5)."""
+        scanner = LfsScanner(self.git, self.repo)
+        plans: list[_LfsPlan] = []
+        for remote in self.targets:
+            items = [
+                i
+                for i in self.items
+                if i.target_remote_id == remote.id
+                and i.needs_push
+                and i.action is not Action.DELETE
+            ]
+            if not items:
+                continue
+            exclude = scanner.present(target_refs.get(remote.id, {}).values())
+            news = sorted({i.new_sha or "" for i in items})
+            pointers = scanner.pointers(news, exclude)  # one walk per target
+            if pointers:
+                plans.append(_LfsPlan(remote, items, news, exclude, pointers))
+        if not plans:
+            return
+        total = {o for plan in plans for o in plan.pointers.values()}
+        self.git.log(f"lfs: {len(total)} object(s) for {len(plans)} target(s)")
+
+        unavailable: set[LfsObject] = set()
+        missing = {o for o in total if not scanner.cached(o)}
+        if missing:
+            fetch_error = self._lfs_fetch(scanner, plans, missing)
+            unavailable = {o for o in missing if not scanner.cached(o)}
+            if unavailable:
+                example = min(unavailable).oid
+                message = (
+                    f"LFS objects unavailable from the source ({len(unavailable)} in this "
+                    f"run, such as {example})" + (f": {fetch_error}" if fetch_error else "")
+                )
+                for plan in plans:
+                    self._lfs_fail(scanner, plan, plan.blobs_of(unavailable), message)
+
+        for plan in plans:
+            if not any(i.status is ItemStatus.PENDING for i in plan.items):
+                continue
+            objects = set(plan.pointers.values()) - unavailable
+            failure = self._lfs_push(plan.remote, objects, scanner)
+            if failure is None:
+                continue
+            error, refused_ids = failure
+            refused = {o for o in objects if o.oid in refused_ids}
+            rest = objects - refused
+            if refused and (not rest or self._lfs_push(plan.remote, rest, scanner) is None):
+                # Only the refused objects failed: only the refs bringing them fail.
+                self._lfs_fail(scanner, plan, plan.blobs_of(refused), f"LFS upload failed: {error}")
+                continue
+            # The whole target failed (LFS disabled, authentication, network): every ref
+            # bringing LFS objects fails, the others are pushed (REQ-EXE-05).
+            self._lfs_fail(scanner, plan, set(plan.pointers), f"LFS upload failed: {error}")
+
+    def _lfs_fetch(
+        self, scanner: LfsScanner, plans: list[_LfsPlan], missing: set[LfsObject]
+    ) -> str:
+        """Fetch from the source: the tips' objects first, which usually suffices, then
+        the full history of the same commits (ADR-0023). Returns the last error, if any."""
+        shas = sorted({sha for plan in plans for sha in plan.news})
+        error = ""
+        for options in ([], ["--all"]):
+            base = ["lfs", "fetch", *options, self.source.url]
+            fixed = sum(len(a) + 3 for a in self.git.command(base, self.source))
+            for batch in arg_batches(shas, max(PUSH_COMMAND_BUDGET - fixed, 1)):
+                res = self.git.run([*base, *batch], cwd=self.repo, remote=self.source, check=False)
+                if res.returncode != 0:
+                    error = scanner.error_text(res.stderr)
+            if all(scanner.cached(o) for o in missing):
+                return ""
+        return error
+
+    def _lfs_push(
+        self, remote: RemoteSpec, objects: set[LfsObject], scanner: LfsScanner
+    ) -> tuple[str, set[str]] | None:
+        """None on success, else the error message and the object ids git-lfs reported
+        failing one by one (read from all of its output, not the shortened message)."""
+        if not objects:
+            return None
+        res = self.git.run(
+            ["lfs", "push", "--object-id", remote.url, "--stdin"],
+            cwd=self.repo,
+            remote=remote,
+            stdin="".join(f"{o.oid}\n" for o in sorted(objects)),
+            check=False,
+        )
+        if res.returncode == 0:
+            return None
+        return scanner.error_text(res.stderr) or "failed", failed_objects(res.stderr)
+
+    def _lfs_fail(self, scanner: LfsScanner, plan: _LfsPlan, blobs: set[str], message: str) -> None:
+        pending = [i for i in plan.items if i.status is ItemStatus.PENDING]
+        news = sorted({i.new_sha or "" for i in pending})
+        hit = scanner.introducers(blobs, news, plan.exclude)
+        for item in pending:
+            if item.new_sha in hit:
+                item.fail(ErrorCode.LFS_ERROR, message)
+
     # -- main --
 
     def execute(self) -> RunResultReport:
@@ -368,6 +490,7 @@ class RunExecutor:
                 )
                 for item in updates:
                     apply_fast_forward(item, verdicts[item.old_sha or "", item.new_sha or ""])
+            self._lfs(target_refs)
             for remote in self.targets:
                 pending = [
                     i for i in self.items if i.target_remote_id == remote.id and i.needs_push

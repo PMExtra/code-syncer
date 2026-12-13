@@ -9,10 +9,12 @@
 
 from __future__ import annotations
 
+import contextlib
 import os
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import tempfile
 import threading
@@ -49,6 +51,48 @@ def is_plain_http(remote: RemoteSpec) -> bool:
     return remote.url.startswith("http://")
 
 
+def arg_batches(args: list[str], max_chars: int) -> list[list[str]]:
+    """Split arguments so each batch's command line stays under ``max_chars``."""
+    batches: list[list[str]] = []
+    size = 0
+    for arg in args:
+        if not batches or size + len(arg) + 3 > max_chars:
+            batches.append([])
+            size = 0
+        batches[-1].append(arg)
+        size += len(arg) + 3
+    return batches
+
+
+MIN_GIT_VERSION = (2, 32)  # rev-list --filter=object:type (design §16, ADR-0023)
+
+
+def git_version_problem() -> str | None:
+    """Why the git on PATH cannot serve a worker, or None when it can."""
+    try:
+        out = subprocess.run(
+            ["git", "--version"], capture_output=True, text=True, check=True, timeout=30
+        ).stdout
+    except (OSError, subprocess.SubprocessError) as exc:
+        return f"git is not usable: {exc}"
+    found = re.search(r"(\d+)\.(\d+)", out)
+    if found is None:
+        return f"cannot read the git version from {out.strip()!r}"
+    if (int(found[1]), int(found[2])) < MIN_GIT_VERSION:
+        need = ".".join(map(str, MIN_GIT_VERSION))
+        return f"git {need} or later is required, found {out.strip()!r}"
+    return None
+
+
+def _kill_group(proc: subprocess.Popen[bytes]) -> None:
+    killpg = getattr(os, "killpg", None)  # not on Windows
+    if killpg is None:
+        proc.kill()
+        return
+    with contextlib.suppress(ProcessLookupError):
+        killpg(proc.pid, signal.SIGKILL)
+
+
 class GitError(Exception):
     def __init__(self, code: ErrorCode, message: str) -> None:
         super().__init__(message)
@@ -79,6 +123,7 @@ class GitResult:
     returncode: int
     stdout: str
     stderr: str
+    raw_stdout: bytes = b""  # only when asked for (``raw=True``)
 
 
 class GitSession:
@@ -192,6 +237,8 @@ class GitSession:
             "http.lowSpeedLimit=1000",
             "http.lowSpeedTime=60",
             "advice.pushUpdateRejected=false",
+            # A multiplexing ssh master would outlive the run and escape cancellation.
+            "lfs.ssh.automultiplex=false",
         ]
         if remote is not None and is_plain_http(remote):
             # Only remotes registered with an http:// URL may use plain HTTP (ADR-0013).
@@ -217,14 +264,20 @@ class GitSession:
         stdin: str | None = None,
         check: bool = True,
         quiet: bool = False,
+        raw: bool = False,
+        stdout_to: Path | None = None,
     ) -> GitResult:
-        """Run git. ``quiet`` keeps stderr of expected-to-fail probes out of the run log."""
+        """Run git. ``quiet`` keeps stderr of expected-to-fail probes out of the run log;
+        ``stdout_to`` writes the output to that file instead of holding it in memory."""
         self.control.check()
         self.log("$ git " + " ".join(args))
         cmd = self.command(args, remote)
         # Input goes through an unlinked temp file, not a pipe: communicate() cannot keep
         # feeding a pipe across the timeout retries used for cancellation polling.
-        with tempfile.TemporaryFile() as stdin_file:
+        with (
+            tempfile.TemporaryFile() as stdin_file,
+            open(stdout_to or os.devnull, "wb") as out_file,
+        ):
             if stdin is not None:
                 stdin_file.write(stdin.encode())
                 stdin_file.seek(0)
@@ -233,8 +286,11 @@ class GitSession:
                 cwd=cwd,
                 env=self._env(remote),
                 stdin=stdin_file if stdin is not None else subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
+                stdout=out_file if stdout_to is not None else subprocess.PIPE,
                 stderr=subprocess.PIPE,
+                # Its own process group: cancelling must also stop helpers git starts
+                # (git-lfs, git-remote-https, ssh), which hold the pipes open.
+                start_new_session=True,
             )
             while True:
                 try:
@@ -242,17 +298,23 @@ class GitSession:
                     break
                 except subprocess.TimeoutExpired:
                     if self.control.cancel.is_set() or time.monotonic() >= self.control.deadline:
-                        proc.kill()
+                        _kill_group(proc)
                         proc.communicate()
                         self.control.check()
         # Ref names are bytes to git. A name that is not UTF-8 comes out escaped
         # (``\xNN``), which no valid ref name contains, so it fails alone as an
         # invalid name instead of breaking the decoding of the whole listing.
+        raw_out = raw_out or b""  # None when the output went to ``stdout_to``
         out = raw_out.decode("utf-8", "backslashreplace")
         err = raw_err.decode("utf-8", "replace")
         if err.strip() and not (quiet and proc.returncode != 0):
             self.log(err.rstrip())
-        result = GitResult(proc.returncode, out, err)
+        result = GitResult(proc.returncode, out, err, raw_out if raw else b"")
+        if proc.returncode < 0 and self.control.cancel.is_set():
+            # A signal from elsewhere ended git as the run was being stopped (one sent
+            # to the whole service, say): that is the interruption, not a git failure.
+            # A git that exited by itself keeps its result, such as a push's refs.
+            raise Canceled()
         if check and proc.returncode != 0:
             raise self.error(err, limit=2000)
         return result

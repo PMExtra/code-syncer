@@ -5,7 +5,9 @@ from __future__ import annotations
 import logging
 import threading
 import time
+from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from pathlib import Path
 
 import httpx
@@ -50,6 +52,30 @@ class _RunLog:
             raise
 
 
+# How long a stopping worker tries to deliver an interrupted run's result.
+STOP_REPORT_SECONDS = 10.0
+STOPPED = "worker stopped during the run"
+
+
+def _interrupted(report: RunResultReport) -> RunResultReport:
+    """A run cut short by the worker's shutdown: refs already pushed keep their results,
+    the rest fail retryably like an expired lease, and the Server retries (§9.3)."""
+    results = [
+        r.model_copy(update={"reason_code": ErrorCode.LEASE_EXPIRED, "message": STOPPED})
+        if r.reason_code == ErrorCode.CANCELED
+        else r
+        for r in report.ref_results
+    ]
+    return report.model_copy(
+        update={
+            "canceled": False,
+            "error_code": ErrorCode.LEASE_EXPIRED,
+            "error_message": STOPPED,
+            "ref_results": results,
+        }
+    )
+
+
 class WorkerAgent:
     def __init__(
         self,
@@ -73,6 +99,11 @@ class WorkerAgent:
         self._probing = 0
         self._checking = 0
         self._lock = threading.Lock()
+        # Cancellation of the work in progress (runs, probes, credential tasks), to stop
+        # it on shutdown.
+        self._cancels: dict[int, threading.Event] = {}
+        self._stopping = threading.Event()
+        self._stop_deadline = 0.0  # after a stop, result delivery gives up at this time
 
     def run_once(self) -> int:
         """Claim and execute runs synchronously; returns how many ran."""
@@ -97,7 +128,12 @@ class WorkerAgent:
 
     def credential_task(self, spec: CredentialTaskSpec) -> None:
         """One check, reported once: someone is waiting for it, briefly (design §11.1)."""
-        report = run_credential_task(spec)
+        with self._stoppable(threading.Event()) as cancel:
+            report = run_credential_task(spec, cancel)
+        if report.error_code is ErrorCode.CANCELED:
+            # Stopped half-way: there is no result, and the task's lease ends it (§9.3).
+            log.warning("worker stopping: credential task %s dropped", spec.task_id)
+            return
         try:
             self.client.report_credential_task(spec.task_id, report)
         except LeaseLost:
@@ -107,7 +143,12 @@ class WorkerAgent:
 
     def probe(self, spec: ProbeSpec) -> None:
         """One probe, reported once: a lost report is retried an interval later."""
-        report = run_probe(spec)
+        with self._stoppable(threading.Event()) as cancel:
+            report = run_probe(spec, cancel)
+        if report.error_code is ErrorCode.CANCELED:
+            # Stopped half-way: nothing to report, the next interval probes again (§9.3).
+            log.warning("worker stopping: probe of job %s dropped", spec.job_id)
+            return
         try:
             self.client.report_probe(spec.job_id, report)
         except LeaseLost:
@@ -124,53 +165,79 @@ class WorkerAgent:
                 max(1, self.max_credential_tasks), thread_name_prefix="credential"
             ) as checks,
         ):
-            while not stop.is_set():
-                try:
-                    if time.monotonic() - last_heartbeat > 30:
-                        self.client.heartbeat(self._active)
-                        last_heartbeat = time.monotonic()
-                    with self._lock:
-                        free = self.max_concurrency - self._active
-                        free_probes = self.max_probes - self._probing
-                        free_checks = self.max_credential_tasks - self._checking
-                    if free > 0 or free_probes > 0 or free_checks > 0:
-                        work = self.client.claim_work(
-                            max(free, 0), max(free_probes, 0), max(free_checks, 0)
-                        )
-                        for spec in work.runs:
-                            with self._lock:
-                                self._active += 1
-                            try:
-                                pool.submit(self._execute_counted, spec)
-                            except BaseException:
-                                with self._lock:  # never ran: give its slot back
-                                    self._active -= 1
-                                raise
-                        for probe in work.probes:
-                            with self._lock:
-                                self._probing += 1
-                            try:
-                                probes.submit(self._probe_counted, probe)
-                            except BaseException:
+            try:
+                while not stop.is_set():
+                    try:
+                        if time.monotonic() - last_heartbeat > 30:
+                            self.client.heartbeat(self._active)
+                            last_heartbeat = time.monotonic()
+                        with self._lock:
+                            free = self.max_concurrency - self._active
+                            free_probes = self.max_probes - self._probing
+                            free_checks = self.max_credential_tasks - self._checking
+                        if free > 0 or free_probes > 0 or free_checks > 0:
+                            work = self.client.claim_work(
+                                max(free, 0), max(free_probes, 0), max(free_checks, 0)
+                            )
+                            for spec in work.runs:
                                 with self._lock:
-                                    self._probing -= 1
-                                raise
-                        for task in work.credential_tasks:
-                            with self._lock:
-                                self._checking += 1
-                            try:
-                                checks.submit(self._credential_task_counted, task)
-                            except BaseException:
+                                    self._active += 1
+                                try:
+                                    pool.submit(self._execute_counted, spec)
+                                except BaseException:
+                                    with self._lock:  # never ran: give its slot back
+                                        self._active -= 1
+                                    raise
+                            for probe in work.probes:
                                 with self._lock:
-                                    self._checking -= 1
-                                raise
-                except (httpx.HTTPError, LeaseLost, ProtocolError) as exc:
-                    log.warning("server unreachable: %s", exc)
-                except Exception:
-                    # Whatever goes wrong, the loop must outlive it: a worker that has
-                    # quietly stopped claiming looks healthy but runs nothing.
-                    log.exception("claim loop iteration failed")
-                stop.wait(self.poll_seconds)
+                                    self._probing += 1
+                                try:
+                                    probes.submit(self._probe_counted, probe)
+                                except BaseException:
+                                    with self._lock:
+                                        self._probing -= 1
+                                    raise
+                            for task in work.credential_tasks:
+                                with self._lock:
+                                    self._checking += 1
+                                try:
+                                    checks.submit(self._credential_task_counted, task)
+                                except BaseException:
+                                    with self._lock:
+                                        self._checking -= 1
+                                    raise
+                    except (httpx.HTTPError, LeaseLost, ProtocolError) as exc:
+                        log.warning("server unreachable: %s", exc)
+                    except Exception:
+                        # Whatever goes wrong, the loop must outlive it: a worker that has
+                        # quietly stopped claiming looks healthy but runs nothing.
+                        log.exception("claim loop iteration failed")
+                    stop.wait(self.poll_seconds)
+            finally:
+                # Leaving (stop or Ctrl+C): end the runs' git processes instead of
+                # waiting for them; their leases expire and the Server retries them.
+                self.stop_runs()
+
+    def stop_runs(self) -> None:
+        self._stop_deadline = time.monotonic() + STOP_REPORT_SECONDS
+        self._stopping.set()
+        with self._lock:
+            cancels = list(self._cancels.values())
+        for cancel in cancels:
+            cancel.set()
+
+    @contextmanager
+    def _stoppable(self, cancel: threading.Event) -> Iterator[threading.Event]:
+        """Have ``stop_runs`` set ``cancel``, also when the worker is stopping already."""
+        with self._lock:
+            self._cancels[id(cancel)] = cancel
+        if self._stopping.is_set():  # registered after stop_runs took its snapshot
+            cancel.set()
+        try:
+            yield cancel
+        finally:
+            with self._lock:
+                self._cancels.pop(id(cancel), None)
 
     def _probe_counted(self, spec: ProbeSpec) -> None:
         try:
@@ -235,7 +302,14 @@ class WorkerAgent:
         keeper = threading.Thread(target=keep_lease, name=f"lease-{spec.run_id}", daemon=True)
         keeper.start()
         try:
-            report = self._run(spec, control, run_log, secrets)
+            with self._stoppable(control.cancel):
+                report = self._run(spec, control, run_log, secrets)
+            if self._stopping.is_set() and report.canceled:
+                # Stopped by the worker's own shutdown, not by a cancel request: report
+                # what was already pushed, as a retryable failure (design §9.3).
+                log.warning("worker stopping: run %s interrupted", spec.run_id)
+                self._deliver(spec, _interrupted(report), run_log, lost, refused)
+                return
             self._deliver(spec, report, run_log, lost, refused)
         finally:
             done.set()
@@ -305,10 +379,14 @@ class WorkerAgent:
                 log.warning("result upload failed for %s: %s", spec.run_id, exc)
             except httpx.HTTPError as exc:
                 log.warning("result upload failed for %s: %s", spec.run_id, exc)
-            if time.monotonic() >= give_up_at:
+            deadline = give_up_at
+            if self._stopping.is_set():  # a stopping worker gives results a short while
+                deadline = min(deadline, self._stop_deadline)
+            now = time.monotonic()
+            if now >= deadline:
                 log.error("giving up reporting run %s; its lease will expire", spec.run_id)
                 return
-            lost.wait(min(delay, self.report_retry_max_seconds))
+            lost.wait(min(delay, self.report_retry_max_seconds, deadline - now))
             delay *= 2
         if garbled and refused.is_set():
             # The Server ended the lease itself, which it does when it stores a result.

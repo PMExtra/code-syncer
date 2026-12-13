@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import threading
 import time
 
 from code_syncer.core.errors import ErrorCode
@@ -13,21 +14,29 @@ from code_syncer.worker.platform_api import PLATFORM_APIS, PlatformError, http_c
 
 log = logging.getLogger(__name__)
 TIME_SHARE = 0.75  # leave room within the lease to deliver the report
+STOPPED = "the check was stopped"
 
 
-def run_credential_task(spec: CredentialTaskSpec) -> CredentialTaskReport:
-    """Never raises: whatever happens becomes the report."""
+def run_credential_task(
+    spec: CredentialTaskSpec, cancel: threading.Event | None = None
+) -> CredentialTaskReport:
+    """Never raises: whatever happens becomes the report. ``cancel`` ends the task's git
+    early (a stopping worker); a platform API request in flight runs to its timeout."""
+    cancel = cancel or threading.Event()
     secret = spec.credential.secret
     report = CredentialTaskReport(lease_token=spec.lease_token)
     deadline = time.monotonic() + spec.lease_seconds * TIME_SHARE
     try:
+        if cancel.is_set():  # stopping already: do not start a request that cannot end
+            report.error_code, report.error_message = ErrorCode.CANCELED, STOPPED
+            return report
         if spec.inspect_token:
             _inspect(spec, report, deadline)
             if report.error_code == ErrorCode.AUTH_FAILED:
                 return report  # a rejected token cannot list a repository either
             # Otherwise, e.g. 403 for a read_repository-only token, git may still work.
         if spec.remote is not None:
-            _list(spec, report, deadline)
+            _list(spec, report, Control(deadline, cancel))
     except Exception as exc:
         log.exception("credential task %s failed unexpectedly", spec.task_id)
         report.error_code = ErrorCode.INTERNAL_ERROR
@@ -55,10 +64,10 @@ def _inspect(spec: CredentialTaskSpec, report: CredentialTaskReport, deadline: f
         report.error_message = "the token is revoked or inactive"
 
 
-def _list(spec: CredentialTaskSpec, report: CredentialTaskReport, deadline: float) -> None:
+def _list(spec: CredentialTaskSpec, report: CredentialTaskReport, control: Control) -> None:
     assert spec.remote is not None  # noqa: S101
     git = GitSession(
-        Control(deadline=deadline),
+        control,
         lambda line: log.debug("credential task %s: %s", spec.task_id, line),
         [spec.credential.secret],
     )
@@ -68,8 +77,8 @@ def _list(spec: CredentialTaskSpec, report: CredentialTaskReport, deadline: floa
     except GitError as exc:  # outranks an inspection error: it is what syncing will hit
         report.connected = False
         report.error_code, report.error_message = exc.code, exc.message
-    except Canceled:
+    except Canceled:  # the worker is stopping and drops the report; keep it well-formed
         report.connected = False
-        report.error_code, report.error_message = ErrorCode.TIMEOUT, "the check timed out"
+        report.error_code, report.error_message = ErrorCode.CANCELED, STOPPED
     finally:
         git.close()

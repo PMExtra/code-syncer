@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import socket
 import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -10,10 +12,14 @@ import httpx
 import pytest
 
 from code_syncer.core.errors import ErrorCode
+from code_syncer.core.plan import Action, ItemStatus
 from code_syncer.core.protocol import (
     ClaimResponse,
     CredentialSpec,
+    CredentialTaskSpec,
     LeaseResponse,
+    ProbeSpec,
+    RefResultReport,
     RemoteSpec,
     RunResultReport,
     RunSpec,
@@ -282,3 +288,140 @@ def test_garbled_replies_that_never_reach_the_server_stay_a_warning(
 class _NoLog:
     def flush(self) -> None:
         pass
+
+
+def test_stopping_the_worker_interrupts_runs_and_reports_them_retryable_req_nfr_02(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Design §9.3: on shutdown the runs' git processes end at once; what was already
+    pushed is still reported, and the run fails retryably instead of as canceled."""
+    started = threading.Event()
+
+    class Executor:
+        def __init__(self, spec: RunSpec, _cache: Path, git: Any) -> None:
+            self.spec, self.control = spec, git.control
+
+        def execute(self) -> RunResultReport:
+            started.set()
+            assert self.control.cancel.wait(30)
+            done = RefResultReport(
+                target_remote_id="d",
+                rule_key="r",
+                source_ref="refs/heads/a",
+                source_sha="1" * 40,
+                target_ref="refs/heads/a",
+                old_sha="2" * 40,
+                new_sha="1" * 40,
+                action=Action.FORCE_UPDATE,
+                status=ItemStatus.SUCCESS,
+            )
+            cut = done.model_copy(
+                update={
+                    "target_ref": "refs/heads/b",
+                    "status": ItemStatus.FAILED,
+                    "reason_code": ErrorCode.CANCELED,
+                }
+            )
+            return RunResultReport(
+                lease_token=self.spec.lease_token,
+                canceled=True,
+                error_code=ErrorCode.CANCELED,
+                ref_results=[done, cut],
+            )
+
+    client = FakeClient([])
+    monkeypatch.setattr(agent_module, "RunExecutor", Executor)
+    agent = WorkerAgent(client, tmp_path)  # type: ignore[arg-type]
+    run = threading.Thread(target=agent.execute, args=(_spec(),))
+    run.start()
+    assert started.wait(10)
+    agent.stop_runs()
+    run.join(10)
+    assert not run.is_alive()
+    [report] = client.reports
+    assert not report.canceled and report.error_code is ErrorCode.LEASE_EXPIRED
+    assert [(r.status, r.reason_code) for r in report.ref_results] == [
+        (ItemStatus.SUCCESS, None),
+        (ItemStatus.FAILED, ErrorCode.LEASE_EXPIRED),
+    ]
+
+    # A run that starts after the stop is canceled at once.
+    late = threading.Thread(target=agent.execute, args=(_spec(),))
+    late.start()
+    late.join(10)
+    assert not late.is_alive() and len(client.reports) == 2
+
+
+def test_stopping_cuts_result_retries_short_req_nfr_02(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A run already retrying its report does not hold a stopping worker for the full
+    retry window (design §9.3)."""
+    client = FakeClient([_status_error(503) for _ in range(10_000)])
+    agent = _agent(client, tmp_path, monkeypatch)
+    monkeypatch.setattr(agent_module, "STOP_REPORT_SECONDS", 0.2)
+    run = threading.Thread(target=agent.execute, args=(_spec(),))
+    run.start()
+    while client.report_calls < 2:
+        time.sleep(0.01)
+    agent.stop_runs()
+    run.join(5)
+    assert not run.is_alive() and client.reports == []
+
+
+def test_stopping_the_worker_ends_probes_and_credential_tasks_req_nfr_02(tmp_path: Path) -> None:
+    """Design §9.3: a probe or credential check stuck on a server that never answers
+    does not hold a stopping worker until its own time limit; nothing is reported."""
+    reported: list[str] = []
+
+    class Client(FakeClient):
+        def report_probe(self, job_id: str, report: Any) -> None:
+            reported.append(job_id)
+
+        def report_credential_task(self, task_id: str, report: Any) -> None:
+            reported.append(task_id)
+
+    with socket.create_server(("127.0.0.1", 0)) as silent:  # accepts, never answers
+        source = RemoteSpec(
+            id="s",
+            role="source",
+            name="s",
+            url=f"http://127.0.0.1:{silent.getsockname()[1]}/x.git",
+            provider="generic",
+            credential=CredentialSpec(kind="token", username="u", secret="s3cret-value"),
+        )
+        probe = ProbeSpec(
+            job_id="job1", revision=1, source=source, rules=[], lease_token="t", lease_seconds=120
+        )
+        task = CredentialTaskSpec(
+            task_id="task1",
+            lease_token="t",
+            lease_seconds=120,
+            provider="generic",
+            base_url="http://127.0.0.1",
+            credential=source.credential,
+            remote=source,
+        )
+        agent = WorkerAgent(Client([]), tmp_path)  # type: ignore[arg-type]
+        work = [
+            threading.Thread(target=agent.probe, args=(probe,)),
+            threading.Thread(target=agent.credential_task, args=(task,)),
+        ]
+        for thread in work:
+            thread.start()
+        silent.settimeout(20)
+        # Both gits have connected and are waiting for an answer that never comes.
+        held = [silent.accept()[0] for _ in work]
+        started = time.monotonic()
+        agent.stop_runs()
+        for thread in work:
+            thread.join(10)
+        assert not any(thread.is_alive() for thread in work)
+        assert time.monotonic() - started < 10 and reported == []
+
+        # Work that starts after the stop ends at once, unreported as well.
+        agent.probe(probe)
+        agent.credential_task(task.model_copy(update={"inspect_token": True}))
+        assert reported == []
+        for connection in held:
+            connection.close()

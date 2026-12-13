@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import datetime as dt
+import hashlib
 import ipaddress
 import json
 import os
@@ -132,6 +133,13 @@ class GitHttpServer:
         # its description. ``api_status`` forces another answer, e.g. 403 or 404.
         self.api_tokens: dict[str, dict[str, Any]] = {}
         self.api_status: int | None = None
+        # Git LFS (design §8.5): objects per repository, repositories without LFS, and
+        # objects whose upload the server refuses.
+        self.lfs_root = root / "lfs"
+        self.lfs_disabled: set[str] = set()
+        self.lfs_refused: set[str] = set()
+        # False: transfer actions carry no credentials, so git-lfs asks for them itself.
+        self.lfs_action_auth = True
         self.ca_pem, cert, key = make_tls_material(root)
         self._httpd = make_server(
             "127.0.0.1", 0, self._app, server_class=_ThreadingServer, handler_class=_QuietHandler
@@ -185,6 +193,60 @@ class GitHttpServer:
         start_response(f"{status} {reasons[status]}", headers)
         return [json.dumps(body).encode()]
 
+    def lfs_object(self, repo: str, oid: str) -> Path:
+        return self.lfs_root / repo / oid
+
+    def _lfs(
+        self, environ: dict[str, Any], start_response: Any, path: str, body: bytes
+    ) -> Iterable[bytes]:
+        """A minimal LFS server: the batch API and basic transfers (Git LFS API v1)."""
+        method = environ["REQUEST_METHOD"]
+        if path.startswith("/lfs-objects/"):
+            repo, _, oid = path[len("/lfs-objects/") :].rpartition("/")
+            target = self.lfs_object(repo, oid)
+            if method == "PUT":
+                if hashlib.sha256(body).hexdigest() != oid:
+                    start_response("422 Unprocessable Entity", [])
+                    return [b"oid mismatch"]
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(body)
+                start_response("200 OK", [])
+                return [b""]
+            if not target.exists():
+                start_response("404 Not Found", [])
+                return [b""]
+            start_response("200 OK", [("Content-Type", "application/octet-stream")])
+            return [target.read_bytes()]
+        repo = path[1 : -len("/info/lfs/objects/batch")]
+        kind = "application/vnd.git-lfs+json"
+        if method != "POST" or not path.endswith("/info/lfs/objects/batch"):
+            start_response("404 Not Found", [("Content-Type", kind)])
+            return [json.dumps({"message": "not found"}).encode()]
+        if repo in self.lfs_disabled:
+            start_response("404 Not Found", [("Content-Type", kind)])
+            return [json.dumps({"message": "LFS is not enabled"}).encode()]
+        request = json.loads(body)
+        header = {"Authorization": environ["HTTP_AUTHORIZATION"]} if self.lfs_action_auth else {}
+        objects = []
+        for obj in request["objects"]:
+            oid, here = obj["oid"], self.lfs_object(repo, obj["oid"]).exists()
+            href = f"{self.url}/lfs-objects/{repo}/{oid}"
+            answer: dict[str, Any] = {"oid": oid, "size": obj["size"]}
+            if self.lfs_action_auth:
+                answer["authenticated"] = True
+            if request["operation"] == "download":
+                if here:
+                    answer["actions"] = {"download": {"href": href, "header": header}}
+                else:
+                    answer["error"] = {"code": 404, "message": "object does not exist"}
+            elif oid in self.lfs_refused:
+                answer["error"] = {"code": 422, "message": "object refused"}
+            elif not here:
+                answer["actions"] = {"upload": {"href": href, "header": header}}
+            objects.append(answer)
+        start_response("200 OK", [("Content-Type", kind)])
+        return [json.dumps({"transfer": "basic", "objects": objects}).encode()]
+
     def _app(self, environ: dict[str, Any], start_response: Any) -> Iterable[bytes]:
         if environ.get("PATH_INFO") == "/api/v4/personal_access_tokens/self":
             return self._token_api(environ, start_response)
@@ -202,6 +264,9 @@ class GitHttpServer:
         else:
             length = int(environ.get("CONTENT_LENGTH") or 0)
             body = environ["wsgi.input"].read(length) if length else b""
+        path = environ.get("PATH_INFO", "")
+        if "/info/lfs/" in path or path.startswith("/lfs-objects/"):
+            return self._lfs(environ, start_response, path, body)
         env = {
             "PATH": os.environ["PATH"],
             "GIT_PROJECT_ROOT": str(self.root),
@@ -278,6 +343,36 @@ class GitHttpServer:
             .strip()
         )
         tree = self.git(repo, "mktree", stdin=f"100644 blob {blob}\tdata.bin\n")
+        args = ["commit-tree", tree, "-m", message]
+        if parent:
+            args += ["-p", parent]
+        return self.git(repo, *args)
+
+    def commit_with_lfs(
+        self,
+        repo: str,
+        message: str,
+        files: dict[str, bytes],
+        parent: str | None = None,
+        plain: dict[str, str] | None = None,
+    ) -> str:
+        """Commit LFS pointers for ``files`` (objects go to this server's LFS store) and
+        ``plain`` files as they are."""
+        entries = []
+        for name, text in sorted((plain or {}).items()):
+            blob = self.git(repo, "hash-object", "-w", "--stdin", stdin=text)
+            entries.append(f"100644 blob {blob}\t{name}\n")
+        for name, data in sorted(files.items()):
+            oid = hashlib.sha256(data).hexdigest()
+            stored = self.lfs_object(repo, oid)
+            stored.parent.mkdir(parents=True, exist_ok=True)
+            stored.write_bytes(data)
+            pointer = (
+                f"version https://git-lfs.github.com/spec/v1\noid sha256:{oid}\nsize {len(data)}\n"
+            )
+            blob = self.git(repo, "hash-object", "-w", "--stdin", stdin=pointer)
+            entries.append(f"100644 blob {blob}\t{name}\n")
+        tree = self.git(repo, "mktree", stdin="".join(entries))
         args = ["commit-tree", tree, "-m", message]
         if parent:
             args += ["-p", parent]

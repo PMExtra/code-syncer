@@ -803,6 +803,10 @@ def report_result(
             item.fail(ErrorCode.INTERNAL_ERROR, "worker reported an unfinished item")
         items.append(item)
     error = ErrorCode.CANCELED if report.canceled else report.error_code
+    if error is ErrorCode.LEASE_EXPIRED and run.cancel_requested:
+        # A stopping worker cut short a run the user had canceled: canceled, not
+        # retried, as when its lease expires (design §9.3).
+        error = ErrorCode.CANCELED
     complete(
         db,
         run,

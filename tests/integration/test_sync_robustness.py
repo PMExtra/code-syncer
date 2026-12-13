@@ -10,7 +10,7 @@ import pytest
 from sqlalchemy import update
 
 from code_syncer.core.errors import ErrorCode
-from code_syncer.core.protocol import RemoteSpec
+from code_syncer.core.protocol import RemoteSpec, RunResultReport
 from code_syncer.server.models import Run
 from code_syncer.worker.executor import RunExecutor
 from code_syncer.worker.git import GitError
@@ -290,3 +290,28 @@ def test_canceled_run_whose_worker_vanishes_is_not_retried(
     assert (run["status"], run["error_code"]) == ("canceled", "CANCELED"), run
     assert [r["id"] for r in p.api.get(p.t("/runs"))["items"]] == [run_id]  # no retry queued
     assert git.refs("dst.git") == {}
+
+
+def test_stopped_worker_report_after_a_cancel_request_is_not_retried(
+    platform: Platform, git_server: GitHttpServer
+) -> None:
+    """REQ-EXE-03, REQ-NFR-02: a worker stopping mid-run reports LEASE_EXPIRED; when the
+    user had asked to cancel, the run ends canceled without a retry (design §9.3)."""
+    p, git = platform, git_server
+    c1 = _repos(git)
+    job = _job(p, git, {"refs/heads/main": c1})
+    stopped = RunResultReport(
+        lease_token="", error_code=ErrorCode.LEASE_EXPIRED, error_message="worker stopped"
+    )
+    for cancel, expected, retries in ((False, "failed", 1), (True, "canceled", 0)):
+        run_id = p.api.post(p.t(f"/jobs/{job['id']}/sync"), {}, expect=202)["run_id"]
+        [spec] = p.agent.client.claim(1)
+        if cancel:
+            p.api.post(p.t(f"/runs/{run_id}/cancel"), expect=202)
+        p.agent.client.report(run_id, stopped.model_copy(update={"lease_token": spec.lease_token}))
+        run = p.api.get(p.t(f"/runs/{run_id}"))
+        assert run["status"] == expected, run
+        queued = [r for r in p.api.get(p.t("/runs"))["items"] if r["status"] == "queued"]
+        assert len(queued) == retries
+        for r in queued:  # out of the way of the next round
+            p.api.post(p.t(f"/runs/{r['id']}/cancel"), expect=202)
