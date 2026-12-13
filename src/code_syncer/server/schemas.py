@@ -113,6 +113,9 @@ class MemberOut(BaseModel):
     role: RoleName
 
 
+QueueReason = Literal["scheduled", "job_busy", "no_worker", "waiting"]
+
+
 class AdminRunOut(BaseModel):
     """Run status metadata for platform admins (design §5.1): no results, logs or config."""
 
@@ -129,6 +132,7 @@ class AdminRunOut(BaseModel):
     created_at: datetime
     started_at: datetime | None
     finished_at: datetime | None
+    queue_reason: QueueReason | None = None
 
 
 class AuditLogOut(BaseModel):
@@ -522,6 +526,7 @@ class RunOut(OrmModel):
     error_message: str | None
     has_changes: bool
     cancel_requested: bool
+    queue_reason: QueueReason | None = None  # queued runs only (design §10.5)
 
 
 class RunDetailOut(RunOut):
@@ -567,19 +572,24 @@ class ChangeOut(RefResultOut):
 # ---- notifications (design §13, ADR-0021) ---------------------------------
 
 ChannelKind = Literal["webhook", "wecom", "dingtalk", "feishu"]
-TeamEvent = Literal[
+# Team and platform events; which a channel takes depends on whose it is (§13.3).
+NotifyEvent = Literal[
     "run_failed",
     "run_recovered",
     "ref_force_updated",
     "ref_deleted",
     "credential_invalid",
     "credential_expiring",
+    "worker_offline",
+    "worker_recovered",
+    "worker_incompatible",
+    "no_available_worker",
 ]
 
 
 class SubscriptionIn(BaseModel):
     job_id: str | None = None  # None: every job of the team
-    events: list[TeamEvent] = Field(min_length=1)
+    events: list[NotifyEvent] = Field(min_length=1)
 
 
 class SubscriptionOut(BaseModel):

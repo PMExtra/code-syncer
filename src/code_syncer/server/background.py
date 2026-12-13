@@ -9,7 +9,7 @@ import time
 from sqlalchemy.orm import Session, sessionmaker
 
 from code_syncer.server.config import Settings
-from code_syncer.server.services import credential_events
+from code_syncer.server.services import credential_events, worker_ops
 from code_syncer.server.services.probes import schedule_reconciles
 from code_syncer.server.services.retention import run_cleanup
 from code_syncer.server.services.runs import reap_expired_leases
@@ -17,6 +17,7 @@ from code_syncer.server.services.runs import reap_expired_leases
 log = logging.getLogger(__name__)
 
 CLEANUP_RETRY_SECONDS = 600.0  # after a failed clean-up
+WORKER_CHECK_SECONDS = 60.0
 
 
 class BackgroundLoop:
@@ -27,6 +28,8 @@ class BackgroundLoop:
         self._thread = threading.Thread(target=self._run, name="background-loop", daemon=True)
         self._next_cleanup = time.monotonic() + settings.cleanup_delay_seconds
         self._next_expiry_check = time.monotonic()
+        # Workers could not reach a stopped Server: give them time to come back first.
+        self._next_worker_check = time.monotonic() + worker_ops.OFFLINE_AFTER.total_seconds()
 
     def start(self) -> None:
         self._thread.start()
@@ -45,6 +48,22 @@ class BackgroundLoop:
                 log.info("queued %d scheduled reconcile run(s)", queued)
         self.cleanup_if_due()
         self.expiry_check_if_due()
+        self.worker_check_if_due()
+
+    def worker_check_if_due(self) -> None:
+        """Workers gone quiet or back and runs nobody can take, once a minute (§10.5)."""
+        now = time.monotonic()
+        if now < self._next_worker_check:
+            return
+        self._next_worker_check = now + WORKER_CHECK_SECONDS
+        try:
+            with self._factory() as db:
+                told = worker_ops.check(db, self._settings)
+        except Exception:
+            log.exception("worker check failed")
+            return
+        if told:
+            log.info("queued %d platform event(s)", told)
 
     def expiry_check_if_due(self) -> None:
         """Credential expiry reminders, once an interval (design §11.2)."""

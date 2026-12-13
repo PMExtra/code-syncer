@@ -45,6 +45,10 @@ TITLES = {
     "ref_deleted": "发生 ref 删除",
     "credential_invalid": "凭据失效",
     "credential_expiring": "凭据即将到期",
+    "worker_offline": "Worker 离线",
+    "worker_recovered": "Worker 恢复在线",
+    "worker_incompatible": "Worker 版本不兼容",
+    "no_available_worker": "长时间无可用 Worker",
 }
 
 
@@ -259,13 +263,53 @@ def _told_failure(
     )
 
 
+def fault(
+    db: Session,
+    subject_type: str,
+    subject_id: str,
+    event: str,
+    fingerprint: str,
+    now: datetime,
+    settings: Settings,
+) -> int | None:
+    """A fault of one fingerprint per subject (design §13.2): how many were held back
+    since the last notice if this one is to go now, else None."""
+    state = db.scalar(
+        select(NotifyState).where(
+            NotifyState.subject_type == subject_type,
+            NotifyState.subject_id == subject_id,
+            NotifyState.event == event,
+        )
+    )
+    if state is None:
+        db.add(
+            NotifyState(
+                subject_type=subject_type,
+                subject_id=subject_id,
+                event=event,
+                fingerprint=fingerprint,
+                last_sent_at=now,
+                suppressed_count=0,
+            )
+        )
+        return 0
+    quiet = timedelta(hours=settings.notifications.quiet_hours)
+    if state.fingerprint == fingerprint and now - state.last_sent_at < quiet:
+        state.suppressed_count += 1
+        return None
+    held_back = state.suppressed_count if state.fingerprint == fingerprint else 0
+    state.fingerprint, state.last_sent_at, state.suppressed_count = fingerprint, now, 0
+    return held_back
+
+
 def enqueue(
-    db: Session, team_id: str, job_id: str | None, event: str, payload: dict[str, Any]
+    db: Session, team_id: str | None, job_id: str | None, event: str, payload: dict[str, Any]
 ) -> int:
-    """One outbox row per enabled team channel subscribed to the event.
+    """One outbox row per enabled channel subscribed to the event.
 
     ``job_id`` None: an event of no job (e.g. of a credential), for team-wide
-    subscriptions only (design §13.3).
+    subscriptions only; ``team_id`` None: a platform event, for platform channels
+    (design §13.3).
     """
     matches: ColumnElement[bool] = NotifySubscription.job_id.is_(None)
     if job_id is not None:
@@ -274,7 +318,9 @@ def enqueue(
         select(NotifyChannel.id, NotifySubscription.events)
         .join(NotifySubscription, NotifySubscription.channel_id == NotifyChannel.id)
         .where(
-            NotifyChannel.team_id == team_id,
+            NotifyChannel.team_id.is_(None)
+            if team_id is None
+            else NotifyChannel.team_id == team_id,
             NotifyChannel.enabled.is_(True),
             NotifyChannel.deleted_at.is_(None),
             matches,
@@ -305,7 +351,7 @@ def _base(db: Session, run: Run, job: SyncJob, settings: Settings, now: datetime
 
 
 def title(payload: dict[str, Any]) -> str:
-    subject = payload.get("job") or payload.get("credential") or ""
+    subject = payload.get("job") or payload.get("credential") or payload.get("worker") or "平台"
     return f"{TITLES.get(payload['event'], payload['event'])}：{subject}"
 
 

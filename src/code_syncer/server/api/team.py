@@ -53,6 +53,7 @@ from code_syncer.server.schemas import (
     MemberIn,
     MemberOut,
     Page,
+    QueueReason,
     RefResultOut,
     RefStateOut,
     RevisionDetailOut,
@@ -68,7 +69,13 @@ from code_syncer.server.schemas import (
     WebhookOut,
     WebhookSecretOut,
 )
-from code_syncer.server.services import audit_query, credential_events, platform, policy
+from code_syncer.server.services import (
+    audit_query,
+    credential_events,
+    platform,
+    policy,
+    worker_ops,
+)
 from code_syncer.server.services import inspections as inspection_service
 from code_syncer.server.services import jobs as job_service
 from code_syncer.server.services import members as member_service
@@ -665,8 +672,11 @@ def sync_jobs(body: BatchSyncIn, ctx: Ctx) -> BatchSyncOut:
 # ---- runs -----------------------------------------------------------------
 
 
-def _run_out(ctx: TeamContext, run: Run) -> RunOut:
+def _run_out(ctx: TeamContext, run: Run, reasons: dict[str, QueueReason] | None = None) -> RunOut:
     out = RunOut.model_validate(run)
+    if reasons is None:
+        reasons = worker_ops.queue_reasons(ctx.db, [run])
+    out.queue_reason = reasons.get(run.id)
     if run.config_revision_id:
         rev = ctx.db.get(JobConfigRevision, run.config_revision_id)
         out.config_revision = rev.number if rev else None
@@ -691,7 +701,8 @@ def list_runs(
     next_cursor = (
         encode_cursor(rows[limit - 1].created_at, rows[limit - 1].id) if len(rows) > limit else None
     )
-    return Page(items=[_run_out(ctx, r) for r in rows[:limit]], next_cursor=next_cursor)
+    reasons = worker_ops.queue_reasons(ctx.db, rows[:limit])
+    return Page(items=[_run_out(ctx, r, reasons) for r in rows[:limit]], next_cursor=next_cursor)
 
 
 @router.get("/runs/{run_id}")

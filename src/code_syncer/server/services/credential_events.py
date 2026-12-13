@@ -14,7 +14,7 @@ from sqlalchemy import delete, select
 from sqlalchemy.orm import Session
 
 from code_syncer.server.models import Credential, GitServer, NotifyState, Team, utcnow
-from code_syncer.server.services.notify_events import enqueue
+from code_syncer.server.services.notify_events import enqueue, fault
 
 if TYPE_CHECKING:
     from code_syncer.server.config import Settings
@@ -31,7 +31,8 @@ def invalid(db: Session, cred: Credential, settings: Settings) -> None:
     if cred.deleted_at is not None or team is None or team.deleted_at is not None:
         return  # e.g. a run still out when the credential was deleted
     now = utcnow()
-    held_back = _fault(db, cred.id, INVALID, f"secret:{cred.secret_version}", now, settings)
+    fingerprint = f"secret:{cred.secret_version}"
+    held_back = fault(db, CREDENTIAL, cred.id, INVALID, fingerprint, now, settings)
     if held_back is None:
         return
     lines = [f"认证失败：{cred.last_error or '凭据无效'}", "请更新凭据，或在凭据页面测试连接。"]
@@ -82,7 +83,7 @@ def check_expiring(db: Session, settings: Settings, now: datetime | None = None)
                 continue
             due.add(cred.id)
             fingerprint = f"expires:{cred.expires_at.date().isoformat()}"
-            if _fault(db, cred.id, EXPIRING, fingerprint, now, settings) is not None:
+            if fault(db, CREDENTIAL, cred.id, EXPIRING, fingerprint, now, settings) is not None:
                 _tell(db, cred, EXPIRING, _expiry_lines(cred.expires_at, left), now, settings)
                 told += 1
         if len(batch) < CHECK_BATCH:
@@ -127,38 +128,6 @@ def _expiry_lines(expires_at: datetime, left: timedelta) -> list[str]:
     days = left.days
     when = "不到 1 天" if days == 0 else f"{days} 天"
     return [f"凭据将于 {day}（UTC）到期，还剩 {when}。", "请在到期前更换凭据。"]
-
-
-def _fault(
-    db: Session, subject_id: str, event: str, fingerprint: str, now: datetime, settings: Settings
-) -> int | None:
-    """How many were held back since the last notice, if this one is to go; else None."""
-    state = db.scalar(
-        select(NotifyState).where(
-            NotifyState.subject_type == CREDENTIAL,
-            NotifyState.subject_id == subject_id,
-            NotifyState.event == event,
-        )
-    )
-    if state is None:
-        db.add(
-            NotifyState(
-                subject_type=CREDENTIAL,
-                subject_id=subject_id,
-                event=event,
-                fingerprint=fingerprint,
-                last_sent_at=now,
-                suppressed_count=0,
-            )
-        )
-        return 0
-    quiet = timedelta(hours=settings.notifications.quiet_hours)
-    if state.fingerprint == fingerprint and now - state.last_sent_at < quiet:
-        state.suppressed_count += 1
-        return None
-    held_back = state.suppressed_count if state.fingerprint == fingerprint else 0
-    state.fingerprint, state.last_sent_at, state.suppressed_count = fingerprint, now, 0
-    return held_back
 
 
 def _tell(

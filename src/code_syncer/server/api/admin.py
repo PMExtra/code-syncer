@@ -66,7 +66,7 @@ from code_syncer.server.security import (
     hash_password,
     token_digest,
 )
-from code_syncer.server.services import audit_query, platform
+from code_syncer.server.services import audit_query, platform, worker_ops
 from code_syncer.server.services import inspections as inspection_service
 from code_syncer.server.services import members as member_service
 from code_syncer.server.services.audit_query import AuditFilter
@@ -306,6 +306,7 @@ def list_runs(
         )
     rows = db.execute(stmt.order_by(Run.created_at.desc(), Run.id.desc()).limit(limit + 1)).all()
     last = rows[limit - 1][0] if len(rows) > limit else None
+    reasons = worker_ops.queue_reasons(db, [row[0] for row in rows[:limit]])
     return Page(
         items=[
             AdminRunOut(
@@ -322,6 +323,7 @@ def list_runs(
                 created_at=run.created_at,
                 started_at=run.started_at,
                 finished_at=run.finished_at,
+                queue_reason=reasons.get(run.id),
             )
             for run, slug, deleted_at, job_name, worker_name in rows[:limit]
         ],

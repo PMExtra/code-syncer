@@ -206,6 +206,7 @@ def test_admin_runs_show_status_metadata_of_all_teams(
         "created_at",
         "started_at",
         "finished_at",
+        "queue_reason",
     }
     assert (first["team"], first["team_deleted"], first["job_name"], first["status"]) == (
         "alpha",

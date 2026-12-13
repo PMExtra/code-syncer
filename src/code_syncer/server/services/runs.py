@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
-from sqlalchemy import Select, and_, event, func, insert, or_, select, update
+from sqlalchemy import Row, Select, and_, event, func, insert, or_, select, update
 from sqlalchemy.exc import DBAPIError, IntegrityError, OperationalError
 from sqlalchemy.orm import Session
 
@@ -57,6 +58,8 @@ if TYPE_CHECKING:
 log = logging.getLogger(__name__)
 DEFAULT_TOKEN_USERNAME = "oauth2"  # noqa: S105 - a username, not a secret
 CLAIM_PAGE = 100
+AFFINITY_WINDOW = timedelta(seconds=30)  # design §9.3
+ONLINE_WINDOW = timedelta(seconds=60)  # seen this recently: online (design §10.5)
 CLAIM_CHUNK_MIN = 10  # candidates whose context is loaded together, at least
 
 
@@ -101,11 +104,26 @@ def trigger(
         merged = queued is not None
         if queued is not None:
             queued.scope = merge_scope(queued.scope, scope)
-            if trigger_type in ("manual", "config"):
-                queued.not_before = None  # a person is waiting: skip a retry's backoff
+            now = utcnow()
+            if trigger_type in ("manual", "config") and (
+                queued.not_before is not None and queued.not_before > now
+            ):
+                # A person is waiting: skip a retry's backoff, but keep when it became
+                # claimable, from which its affinity window runs (design §9.3).
+                queued.not_before = now
             run = queued
         else:
             run = Run(id=new_id(), job_id=job.id, team_id=job.team_id, scope=scope)
+            # Affinity: the worker that ran the job last has its mirror warm (§9.3).
+            # A worker that lost its last run's lease may be gone: no preference then.
+            last = db.execute(
+                select(Run.worker_id, Run.error_code)
+                .where(Run.job_id == job.id, Run.worker_id.is_not(None))
+                .order_by(Run.started_at.desc())
+                .limit(1)
+            ).first()
+            if last is not None and last.error_code != ErrorCode.LEASE_EXPIRED:
+                run.preferred_worker_id = last.worker_id
             if delay_seconds:
                 run.not_before = utcnow() + timedelta(seconds=delay_seconds)
         try:
@@ -205,7 +223,13 @@ def claim(
     now = utcnow()
     busy = select(Run.job_id).where(Run.status == RunStatus.RUNNING)
     queue = (
-        select(Run.id, Run.created_at, Run.job_id)
+        select(
+            Run.id,
+            Run.created_at,
+            Run.job_id,
+            Run.preferred_worker_id,
+            func.coalesce(Run.not_before, Run.created_at),
+        )
         .join(SyncJob, SyncJob.id == Run.job_id)
         .join(Team, Team.id == Run.team_id)
         .where(
@@ -245,7 +269,7 @@ def database_trouble(exc: BaseException) -> bool:
 def _walk_queue(
     db: Session,
     worker: Worker,
-    queue: Select[str, datetime, str],
+    queue: Select[str, datetime, str, str | None, datetime],
     capacity: int,
     specs: list[RunSpec],
     settings: Settings,
@@ -264,7 +288,9 @@ def _walk_queue(
                     and_(Run.created_at == after[0], Run.id > after[1]),
                 )
             )
-        candidates = [_Candidate(r.id, r.created_at, r.job_id) for r in db.execute(page)]
+        rows = db.execute(page).all()
+        candidates = [_Candidate(r[0], r[1], r[2]) for r in rows]
+        held = _held_for_others(db, worker, rows)
         db.commit()  # end the read transaction; every claim below is its own
         # Context is loaded a chunk at a time: a worker with room for one run should
         # not read a whole page of snapshots to claim the first candidate.
@@ -276,6 +302,8 @@ def _walk_queue(
             for candidate in chunk:
                 if len(specs) >= capacity:
                     return
+                if candidate.run_id in held:
+                    continue
                 try:
                     spec = _claim_one(db, worker, candidate, context, settings, vault, logs)
                 except Exception as exc:
@@ -290,6 +318,53 @@ def _walk_queue(
         if len(candidates) < CLAIM_PAGE:
             return
         after = (candidates[-1].created_at, candidates[-1].run_id)
+
+
+_QueueRow = Row[str, datetime, str, str | None, datetime]  # id, created, job, preferred, ready
+
+
+def _held_for_others(
+    db: Session,
+    worker: Worker,
+    rows: Sequence[_QueueRow],
+) -> set[str]:
+    """Runs still kept for the online active worker they prefer (affinity, §9.3).
+
+    The window runs from when a run became claimable: its own time, or the end of the
+    job's previous run if it waited behind one. Read here rather than written when a run
+    ends, so that ending a run takes no lock on the job's queued run.
+    """
+    now = utcnow()
+    others = {r[3] for r in rows if r[3] and r[3] != worker.id}
+    if not others:
+        return set()
+    online = set(
+        db.scalars(
+            select(Worker.id).where(
+                Worker.id.in_(others),
+                Worker.deleted_at.is_(None),
+                Worker.status == "active",
+                Worker.last_seen_at >= now - ONLINE_WINDOW,
+            )
+        )
+    )
+    kept = [r for r in rows if r[3] in online]
+    if not kept:
+        return set()
+    ended: dict[str, datetime | None] = {
+        job_id: last
+        for job_id, last in db.execute(
+            select(Run.job_id, func.max(Run.finished_at))
+            .where(Run.job_id.in_({r[2] for r in kept}), Run.finished_at.is_not(None))
+            .group_by(Run.job_id)
+        )
+    }
+    held: set[str] = set()
+    for r in kept:
+        claimable = max(r[4], ended.get(r[2]) or r[4])
+        if now - claimable < AFFINITY_WINDOW:
+            held.add(r[0])
+    return held
 
 
 @dataclass(frozen=True)

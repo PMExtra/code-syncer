@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Iterator
 from dataclasses import dataclass
 from typing import Annotated
 
 from fastapi import Depends, Path, Request
 from sqlalchemy import select
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from code_syncer.core.protocol import PROTOCOL_HEADER, SUPPORTED_PROTOCOL_VERSIONS
@@ -16,7 +18,10 @@ from code_syncer.server.errors import ApiError, not_found
 from code_syncer.server.models import Team, TeamMember, User, UserSession, Worker, utcnow
 from code_syncer.server.run_logs import RunLogStore
 from code_syncer.server.security import Vault, constant_time_equals, token_digest
+from code_syncer.server.services import worker_ops
 from code_syncer.server.team_scope import Role, TeamContext
+
+log = logging.getLogger(__name__)
 
 SESSION_COOKIE = "cs_session"
 CSRF_HEADER = "X-CSRF-Token"
@@ -111,13 +116,11 @@ def team_context(team: Annotated[str, Path()], auth: UserAuth, db: Db) -> TeamCo
 Ctx = Annotated[TeamContext, Depends(team_context)]
 
 
-def current_worker(request: Request, db: Db) -> Worker:
+def current_worker(request: Request, db: Db, settings: SettingsDep) -> Worker:
     try:
         version = int(request.headers.get(PROTOCOL_HEADER, "0"))
     except ValueError:
         version = 0
-    if version not in SUPPORTED_PROTOCOL_VERSIONS:
-        raise ApiError(426, "PROTOCOL_UNSUPPORTED", "worker protocol version is not supported")
     scheme, _, token = request.headers.get("Authorization", "").partition(" ")
     worker = (
         db.scalars(
@@ -128,6 +131,17 @@ def current_worker(request: Request, db: Db) -> Worker:
         if scheme.lower() == "bearer" and token
         else None
     )
+    if version not in SUPPORTED_PROTOCOL_VERSIONS:
+        # A worker we know is told about; one we do not only gets the 426 (design §10.5).
+        if worker is not None and worker.status != "disabled":
+            try:
+                worker_ops.incompatible(db, worker, version, settings)
+                db.commit()
+            except SQLAlchemyError:
+                # E.g. two first requests both recording the fault: the 426 still holds.
+                db.rollback()
+                log.warning("cannot record worker_incompatible", exc_info=True)
+        raise ApiError(426, "PROTOCOL_UNSUPPORTED", "worker protocol version is not supported")
     if worker is None:
         raise ApiError(401, "UNAUTHENTICATED", "invalid worker token")
     if worker.status == "disabled":

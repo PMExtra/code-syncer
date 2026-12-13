@@ -364,6 +364,9 @@ class Run(Base):
         Index("ix_runs_status_created", "status", "created_at"),
         Index("ix_runs_team_created", "team_id", "created_at"),
         Index("ix_runs_created", "created_at", "id"),  # /admin/runs (design §5.1)
+        # Affinity (design §9.3): a job's last claimed run, and when its last run ended.
+        Index("ix_runs_job_started", "job_id", "started_at"),
+        Index("ix_runs_job_finished", "job_id", "finished_at"),
         # Data retention (design §14.3).
         Index("ix_runs_finished", "finished_at"),
         Index("ix_runs_config_revision", "config_revision_id"),
@@ -491,11 +494,24 @@ class AuditLog(Base):
 # ---- notifications (design §13, ADR-0021) ----------------------------------
 
 
+_PLATFORM_CHANNEL = text("team_id IS NULL AND deleted_at IS NULL")
+
+
 class NotifyChannel(Base):
     """Where notifications go; ``team_id`` is None for a platform channel."""
 
     __tablename__ = "notify_channels"
-    __table_args__ = (live_unique("uq_notify_channels_team_name", "team_id", "name"),)
+    __table_args__ = (
+        live_unique("uq_notify_channels_team_name", "team_id", "name"),
+        # NULLs are distinct in a unique index: platform channels need their own.
+        Index(
+            "uq_notify_channels_platform_name",
+            "name",
+            unique=True,
+            sqlite_where=_PLATFORM_CHANNEL,
+            postgresql_where=_PLATFORM_CHANNEL,
+        ),
+    )
 
     id: Mapped[str] = _id()
     team_id: Mapped[str | None] = mapped_column(ForeignKey("teams.id"), index=True)
