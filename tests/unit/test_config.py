@@ -99,6 +99,42 @@ def test_lists_from_env_req_cfg_01() -> None:
     assert config.server.trusted_proxies == []
 
 
+def test_retention_and_scheduling_settings_req_aud_07_req_cfg_01(tmp_path: Path) -> None:
+    key = base64.b64encode(os.urandom(32)).decode()
+    defaults = Settings.from_config(load_config(env={"CODE_SYNCER_MASTER_KEY": key}))
+    assert defaults.retention.unchanged_days == 7 and defaults.retention.failed_days == 90
+    assert defaults.retention.changed_days is None  # successful changes kept for good
+    assert defaults.retention.log_days == 365 and defaults.retention.audit_days == 365
+    assert defaults.log_max_bytes == 10 * 1024 * 1024
+    assert (defaults.lease_seconds, defaults.retry_max_attempts) == (90, 3)
+    assert defaults.retry_base_seconds == 10.0
+
+    config_file = _yaml(
+        tmp_path,
+        "retention:\n  changed_days: 730\n  log_max_mb: 2\n"
+        "server:\n  scheduling:\n    lease_seconds: 120\n    retry_max_attempts: 0\n",
+    )
+    env = {
+        "CODE_SYNCER_MASTER_KEY": key,
+        "CODE_SYNCER_RETENTION__UNCHANGED_DAYS": "3",
+        "CODE_SYNCER_SERVER__SCHEDULING__RETRY_BASE_SECONDS": "30",
+    }
+    settings = Settings.from_config(load_config(config_file, env=env))
+    assert settings.retention.unchanged_days == 3 and settings.retention.changed_days == 730
+    assert settings.log_max_bytes == 2 * 1024 * 1024
+    assert (settings.lease_seconds, settings.retry_max_attempts) == (120, 0)
+    assert settings.retry_base_seconds == 30.0
+
+    for name, value in [
+        ("RETENTION__UNCHANGED_DAYS", "0"),
+        ("RETENTION__LOG_MAX_MB", "2048"),
+        ("SERVER__SCHEDULING__LEASE_SECONDS", "10"),
+        ("SERVER__SCHEDULING__RETRY_MAX_ATTEMPTS", "11"),
+    ]:
+        with pytest.raises(ConfigError, match=name.lower().replace("__", r"\.")):
+            load_config(env={f"CODE_SYNCER_{name}": value})
+
+
 def test_secrets_req_cfg_02(tmp_path: Path) -> None:
     key = base64.b64encode(os.urandom(32)).decode()
     key_file = tmp_path / "master.key"

@@ -49,6 +49,14 @@ class ServerTls(Section):
     key: Path | None = None
 
 
+class SchedulingSection(Section):
+    """Run leases and automatic retries (design §9.3, §9.4)."""
+
+    lease_seconds: int = Field(default=90, ge=30, le=3600)
+    retry_max_attempts: int = Field(default=3, ge=0, le=10)
+    retry_base_seconds: float = Field(default=10.0, ge=1, le=3600)
+
+
 class ServerSection(Section):
     host: str = "127.0.0.1"
     port: int = Field(default=8080, ge=1, le=65535)
@@ -56,6 +64,7 @@ class ServerSection(Section):
     trusted_proxies: Annotated[list[str], NoDecode] = ["127.0.0.1", "::1"]
     hsts_max_age: int = Field(default=DEFAULT_HSTS_MAX_AGE, ge=0)
     tls: ServerTls = ServerTls()
+    scheduling: SchedulingSection = SchedulingSection()
 
     @field_validator("trusted_proxies", mode="before")
     @classmethod
@@ -67,6 +76,17 @@ class ServerSection(Section):
                 return []
             return [item.strip() for item in text.split(",") if item.strip()]
         return value
+
+
+class RetentionSection(Section):
+    """How long history is kept, in days (REQ-AUD-07, design §14.3)."""
+
+    unchanged_days: int = Field(default=7, ge=1)
+    failed_days: int = Field(default=90, ge=1)
+    changed_days: int | None = Field(default=None, ge=1)  # None: kept for good
+    log_days: int = Field(default=365, ge=1)
+    audit_days: int = Field(default=365, ge=1)
+    log_max_mb: int = Field(default=10, ge=1, le=100)
 
 
 class DatabaseSection(Section):
@@ -110,6 +130,7 @@ class Config(BaseSettings):
     master_key_file: Path | None = None
     database: DatabaseSection = DatabaseSection()
     server: ServerSection = ServerSection()
+    retention: RetentionSection = RetentionSection()
     worker: WorkerSection = WorkerSection()
 
     @classmethod

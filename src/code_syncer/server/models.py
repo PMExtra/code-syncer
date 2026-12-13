@@ -12,6 +12,7 @@ from typing import Any, ClassVar
 
 from sqlalchemy import (
     JSON,
+    BigInteger,
     Boolean,
     DateTime,
     ForeignKey,
@@ -315,6 +316,7 @@ class JobConfigRevision(Base):
 
 _QUEUED = text("status = 'queued' AND dry_run = false")
 _RUNNING = text("status = 'running'")
+_KEPT_LOG = text("has_changes = true AND log_path IS NOT NULL")
 
 
 class Webhook(Base):
@@ -359,6 +361,15 @@ class Run(Base):
         Index("ix_runs_status_created", "status", "created_at"),
         Index("ix_runs_team_created", "team_id", "created_at"),
         Index("ix_runs_created", "created_at", "id"),  # /admin/runs (design §5.1)
+        # Data retention (design §14.3).
+        Index("ix_runs_finished", "finished_at"),
+        Index("ix_runs_config_revision", "config_revision_id"),
+        Index(
+            "ix_runs_log_expiry",
+            "finished_at",
+            sqlite_where=_KEPT_LOG,
+            postgresql_where=_KEPT_LOG,
+        ),
     )
 
     id: Mapped[str] = _id()
@@ -383,7 +394,8 @@ class Run(Base):
     error_message: Mapped[str | None] = mapped_column(Text)
     has_changes: Mapped[bool] = mapped_column(Boolean, default=False)
     log_path: Mapped[str | None] = mapped_column(String(300))
-    log_size: Mapped[int] = mapped_column(Integer, default=0)
+    # All bytes received; SQLite's INTEGER already holds 64 bits.
+    log_size: Mapped[int] = mapped_column(BigInteger().with_variant(Integer(), "sqlite"), default=0)
     log_truncated: Mapped[bool] = mapped_column(Boolean, default=False)
 
 
@@ -406,6 +418,9 @@ class RefResult(Base):
     __table_args__ = (
         # Paging a run's results in display order (design §15).
         Index("ix_ref_results_run_order", "run_id", "target_remote_id", "target_ref", "id"),
+        # Data retention by outcome and age (design §14.3).
+        Index("ix_ref_results_status_scanned", "status", "scanned_at"),
+        Index("ix_ref_results_action_scanned", "action", "scanned_at"),
     )
 
     id: Mapped[str] = _id()
@@ -431,6 +446,7 @@ class RefState(Base):
     __table_args__ = (
         UniqueConstraint("target_remote_id", "target_ref"),
         Index("ix_ref_states_job_status", "job_id", "status"),  # e.g. failed or invalid refs
+        Index("ix_ref_states_last_run", "last_run_id"),  # runs kept for it (design §14.3)
     )
 
     id: Mapped[str] = _id()

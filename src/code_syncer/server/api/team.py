@@ -654,7 +654,8 @@ def list_ref_states(
 
 @router.get("/runs/{run_id}/log", response_class=PlainTextResponse)
 def get_run_log(run_id: str, ctx: Ctx, logs: LogsDep) -> str:
-    return logs.read(ctx.get(Run, run_id, "run").log_path)
+    run = ctx.get(Run, run_id, "run")
+    return logs.read(run.log_path, run.log_size)
 
 
 @router.post("/runs/{run_id}/cancel", status_code=202)

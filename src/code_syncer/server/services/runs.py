@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
-from sqlalchemy import Select, and_, func, insert, or_, select, update
+from sqlalchemy import Select, and_, event, func, insert, or_, select, update
 from sqlalchemy.exc import DBAPIError, IntegrityError, OperationalError
 from sqlalchemy.orm import Session
 
@@ -45,12 +45,12 @@ from code_syncer.server.models import (
     new_id,
     utcnow,
 )
+from code_syncer.server.run_logs import RunLogStore
 from code_syncer.server.security import constant_time_equals, generate_token, token_digest
 from code_syncer.server.services import policy as policy_service
 
 if TYPE_CHECKING:
     from code_syncer.server.config import Settings
-    from code_syncer.server.run_logs import RunLogStore
     from code_syncer.server.security import Vault
 
 log = logging.getLogger(__name__)
@@ -669,7 +669,7 @@ def append_log(
 ) -> None:
     run = leased_run(db, worker, run_id, lease_token)
     if run.log_path:
-        run.log_size += logs.append(run.log_path, redact(text))
+        run.log_size += logs.append(run.log_path, redact(text), run.log_size)
 
 
 def report_result(
@@ -748,6 +748,8 @@ def complete(
     run.has_changes = has_changes(items)
     run.lease_token_hash = None
     run.lease_expires_at = None
+    if run.log_path:
+        _finish_log(db, run, run.log_path, settings)
     _record_results(db, run, items, scanned_at or now)
     # A clean full scan also settles the refs it did not see, even with nothing planned.
     full_scan = run.scope is None and status is RunStatus.SUCCEEDED
@@ -795,6 +797,41 @@ def complete(
 STATE_BATCH = 500
 # RefState-only status: the ref existed before but a later full scan no longer saw it.
 REF_STATE_INVALID = "invalid"
+
+
+_LOGS_TO_FINISH = "code_syncer.logs_to_finish"
+
+
+def _finish_log(db: Session, run: Run, relative: str, settings: Settings) -> None:
+    """Notes whether the log was cut, and merges its tail once the run's end is committed.
+
+    Log files never stand in the way of recording a run: a log that cannot be read is
+    reported and left as it is (design §14.3).
+    """
+    logs = RunLogStore(settings.log_dir, settings.log_max_bytes)
+    try:
+        run.log_truncated = logs.truncated(relative, run.log_size) or run.log_truncated
+    except Exception:
+        log.warning("cannot read the log of run %s", run.id, exc_info=True)
+    db.info.setdefault(_LOGS_TO_FINISH, []).append((logs, relative, run.log_size))
+
+
+@event.listens_for(Session, "after_commit")
+def _finish_logs_after_commit(db: Session) -> None:
+    if db.in_nested_transaction():
+        return  # a savepoint (as in trigger()), not the end of the transaction
+    for logs, relative, received in db.info.pop(_LOGS_TO_FINISH, []):
+        try:
+            logs.finish(relative, received)
+        except Exception:
+            log.warning("cannot finish run log %s", relative, exc_info=True)
+
+
+@event.listens_for(Session, "after_rollback")
+def _forget_logs_after_rollback(db: Session) -> None:
+    if db.in_nested_transaction():
+        return
+    db.info.pop(_LOGS_TO_FINISH, None)  # the runs did not end after all
 
 
 def _record_results(db: Session, run: Run, items: list[PlanItem], scanned_at: datetime) -> None:

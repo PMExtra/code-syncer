@@ -7,7 +7,7 @@ import binascii
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from code_syncer.config import DEFAULT_HSTS_MAX_AGE, Config, read_secret
+from code_syncer.config import DEFAULT_HSTS_MAX_AGE, Config, RetentionSection, read_secret
 from code_syncer.server.net import (
     DEFAULT_TRUSTED_PROXIES,
     ConfigError,
@@ -53,6 +53,15 @@ class Settings:
     tls_cert: Path | None = None
     tls_key: Path | None = None
     hsts_max_age: int = DEFAULT_HSTS_MAX_AGE
+    # Data retention (design §14.3).
+    retention: RetentionSection = field(default_factory=RetentionSection)
+    cleanup_delay_seconds: float = 60.0  # first clean-up after start
+    cleanup_interval_seconds: float = 24 * 3600.0
+    cleanup_budget_seconds: float = 2.0  # per background tick
+
+    @property
+    def log_max_bytes(self) -> int:
+        return self.retention.log_max_mb * 1024 * 1024
 
     @property
     def native_tls(self) -> bool:
@@ -80,4 +89,8 @@ class Settings:
             tls_cert=server.tls.cert,
             tls_key=server.tls.key,
             hsts_max_age=server.hsts_max_age,
+            lease_seconds=server.scheduling.lease_seconds,
+            retry_max_attempts=server.scheduling.retry_max_attempts,
+            retry_base_seconds=server.scheduling.retry_base_seconds,
+            retention=config.retention,
         )

@@ -1,17 +1,21 @@
-"""Background loop of the Server: lease reaping and scheduled reconciles."""
+"""Background loop of the Server: lease reaping, scheduled reconciles and clean-up."""
 
 from __future__ import annotations
 
 import logging
 import threading
+import time
 
 from sqlalchemy.orm import Session, sessionmaker
 
 from code_syncer.server.config import Settings
 from code_syncer.server.services.probes import schedule_reconciles
+from code_syncer.server.services.retention import run_cleanup
 from code_syncer.server.services.runs import reap_expired_leases
 
 log = logging.getLogger(__name__)
+
+CLEANUP_RETRY_SECONDS = 600.0  # after a failed clean-up
 
 
 class BackgroundLoop:
@@ -20,6 +24,7 @@ class BackgroundLoop:
         self._settings = settings
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._run, name="background-loop", daemon=True)
+        self._next_cleanup = time.monotonic() + settings.cleanup_delay_seconds
 
     def start(self) -> None:
         self._thread.start()
@@ -36,6 +41,30 @@ class BackgroundLoop:
             queued = schedule_reconciles(db)
             if queued:
                 log.info("queued %d scheduled reconcile run(s)", queued)
+        self.cleanup_if_due()
+
+    def cleanup_if_due(self) -> None:
+        """Runs the retention clean-up a slice at a time (design §14.3).
+
+        Each tick spends at most the budget; an unfinished clean-up carries on next tick,
+        and the next one starts an interval after the last one finished.
+        """
+        now = time.monotonic()
+        if now < self._next_cleanup:
+            return
+        try:
+            with self._factory() as db:
+                report = run_cleanup(
+                    db, self._settings, deadline=now + self._settings.cleanup_budget_seconds
+                )
+        except Exception:
+            log.exception("retention clean-up failed")
+            self._next_cleanup = now + CLEANUP_RETRY_SECONDS
+            return
+        if report.deleted:
+            log.info("retention clean-up deleted %s", report.deleted)
+        if report.done:
+            self._next_cleanup = time.monotonic() + self._settings.cleanup_interval_seconds
 
     def _run(self) -> None:
         while not self._stop.wait(self._settings.reaper_interval_seconds):

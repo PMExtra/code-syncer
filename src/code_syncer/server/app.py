@@ -47,7 +47,7 @@ def create_app(
     app.state.engine = engine
     app.state.sessionmaker = factory
     app.state.vault = Vault({settings.key_version: settings.master_key}, settings.key_version)
-    app.state.run_logs = RunLogStore(settings.log_dir)
+    app.state.run_logs = RunLogStore(settings.log_dir, settings.log_max_bytes)
     app.state.background = loop
 
     @app.middleware("http")

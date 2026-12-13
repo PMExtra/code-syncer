@@ -8,11 +8,11 @@ from pathlib import Path
 from alembic import command
 from alembic.autogenerate import compare_metadata
 from alembic.migration import MigrationContext
-from sqlalchemy import insert, select
+from sqlalchemy import insert, select, update
 
 from code_syncer.server.db import make_engine
 from code_syncer.server.migrate import alembic_config, upgrade
-from code_syncer.server.models import Base, SyncJob, Team, utcnow
+from code_syncer.server.models import Base, Run, RunTrigger, SyncJob, Team, utcnow
 
 
 def test_migrations_match_the_models(database_url: str, tmp_path: Path) -> None:
@@ -69,3 +69,32 @@ def test_0004_starts_the_schedules_of_existing_jobs(database_url: str, tmp_path:
     assert both.next_reconcile_at - both.next_probe_at == timedelta(seconds=7200)
     for job_id in ("neither", "gone"):
         assert (rows[job_id].next_probe_at, rows[job_id].next_reconcile_at) == (None, None)
+
+
+def test_0007_upgrades_and_downgrades_with_runs_req_aud_07(
+    database_url: str, tmp_path: Path
+) -> None:
+    """Existing runs and their triggers survive the retention migration both ways."""
+    (tmp_path / "data").mkdir(exist_ok=True)
+    engine = make_engine(database_url)
+    cfg = alembic_config(str(engine.url))
+    try:
+        with engine.begin() as connection:
+            cfg.attributes["connection"] = connection
+            command.upgrade(cfg, "0006")
+            connection.execute(insert(Team).values(id="t", slug="t", name="T"))
+            connection.execute(insert(SyncJob).values(id="j", team_id="t", name="j"))
+            connection.execute(insert(Run).values(id="r", job_id="j", team_id="t"))
+            connection.execute(insert(RunTrigger).values(id="g", run_id="r", type="manual"))
+        upgrade(engine)
+        with engine.begin() as connection:
+            connection.execute(update(Run).values(log_size=2**40))  # beyond 32 bits
+            assert connection.scalar(select(Run.log_size)) == 2**40
+            connection.execute(update(Run).values(log_size=1))
+        with engine.begin() as connection:
+            cfg.attributes["connection"] = connection
+            command.downgrade(cfg, "0006")
+        with engine.connect() as connection:
+            assert connection.scalar(select(RunTrigger.run_id)) == "r"
+    finally:
+        engine.dispose()
