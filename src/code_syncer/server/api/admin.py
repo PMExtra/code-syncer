@@ -7,16 +7,18 @@ from typing import Annotated, Any
 
 from fastapi import APIRouter, Query
 from pydantic import AwareDatetime
-from sqlalchemy import and_, or_, select, true
+from sqlalchemy import and_, or_, select, true, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from code_syncer.core.outcome import RunStatus
+from code_syncer.core.providers import api_capable
 from code_syncer.server import audit
 from code_syncer.server.deps import AdminAuth, Db
 from code_syncer.server.errors import ApiError, not_found, unprocessable
 from code_syncer.server.models import (
     AuditLog,
+    Credential,
     GitServer,
     GitServerTeamAccess,
     Run,
@@ -437,7 +439,23 @@ def update_git_server(
     current = {name: getattr(server, name) for name in GitServerIn.model_fields}
     _check_git_server(db, GitServerIn.model_validate(current | fields))  # as it will be
     _patch(server, fields, nullable)
+    # The server row is written (locked) before its credentials, the order
+    # update_credential takes too; keep it so (design §11.1).
+    db.flush()
+    switched_off: list[str] = []
+    if not api_capable(server.provider):
+        # Without a platform API no credential here can use one (ADR-0020, §11.1).
+        switched_off = list(
+            db.scalars(
+                update(Credential)
+                .where(Credential.git_server_id == server.id, Credential.api_enabled.is_(True))
+                .values(api_enabled=False)
+                .returning(Credential.id)
+            )
+        )
     after = _git_server_audit(server)
+    if switched_off:
+        after["credentials_api_disabled"] = switched_off
     if after != before:
         audit.record(
             db,

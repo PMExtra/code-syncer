@@ -14,6 +14,8 @@ from sqlalchemy.exc import IntegrityError
 from code_syncer.core.outcome import RunStatus
 from code_syncer.core.plan import CHANGE_ACTIONS, ItemStatus
 from code_syncer.core.policy import Access
+from code_syncer.core.protocol import TokenInfo
+from code_syncer.core.providers import api_capable
 from code_syncer.core.refs import is_valid_ref_name
 from code_syncer.server import audit
 from code_syncer.server.config import Settings
@@ -129,6 +131,7 @@ def list_git_servers(ctx: Ctx) -> Page[TeamGitServerOut]:
                 ssh_url=s.ssh_url,
                 zone_id=s.zone_id,
                 access=access[s.id].label,  # type: ignore[arg-type]
+                api_capable=api_capable(s.provider),
             )
             for s in rows
             if access[s.id] > Access.HIDDEN
@@ -145,6 +148,7 @@ def _credential_audit(cred: Credential) -> dict[str, object]:
         "kind": cred.kind,
         "git_server_id": cred.git_server_id,
         "username": cred.username,
+        "api_enabled": cred.api_enabled,
         "secret": "***",
     }
 
@@ -202,6 +206,12 @@ def create_credential(body: CredentialIn, ctx: Ctx, vault: VaultDep) -> Credenti
         username=body.username,
         expires_at=body.expires_at,
     )
+    if body.api_enabled:
+        assert server is not None  # noqa: S101 - hidden servers were refused above
+        token = inspection_service.api_proof(
+            ctx, body.inspection_id, server, body.kind, secret=body.secret
+        )
+        _enable_api(cred, token, body.expires_at is not None)
     cred.secret_ciphertext, cred.key_version = vault.encrypt(body.secret, f"credential:{cred.id}")
     ctx.db.add(cred)
     try:
@@ -228,9 +238,40 @@ def update_credential(
 ) -> CredentialOut:
     ctx.require(Role.MAINTAINER)
     cred = ctx.get(Credential, credential_id, "credential")
+    # Locked and re-read, server first as an admin's provider change does: neither the
+    # token nor the server's platform may change between the proof check below and
+    # this save's commit (design §11.1).
+    server = (
+        ctx.db.get(GitServer, cred.git_server_id)
+        if platform.lock_live(ctx.db, GitServer, cred.git_server_id)
+        else None
+    )
+    if server is None or not platform.lock_live(ctx.db, Credential, cred.id):
+        raise not_found("credential")
+    ctx.db.refresh(server)
+    ctx.db.refresh(cred)
     before = _credential_audit(cred)
+    if cred.api_enabled and not api_capable(server.provider):
+        cred.api_enabled = False  # the server lost its API (design §11.1)
     fields = body.model_dump(exclude_unset=True)
-    reauth = False
+    reauth = username_changed = False
+    # Turning API integration on, or changing the token it uses, needs an inspection of
+    # that token; checked before anything changes (ADR-0020, design §11.1).
+    enabled = body.api_enabled if body.api_enabled is not None else cred.api_enabled
+    token = None
+    if enabled and (not cred.api_enabled or body.secret is not None):
+        token = inspection_service.api_proof(
+            ctx,
+            body.inspection_id,
+            server,
+            cred.kind,
+            secret=body.secret,
+            credential=None if body.secret is not None else cred,
+        )
+    if enabled and "expires_at" in fields:
+        raise unprocessable("the expiry comes from the platform while API integration is on")
+    if body.api_enabled is False:
+        cred.api_enabled = False  # the expiry stays, for the user to keep up from now on
     if "name" in fields and body.name:
         cred.name = body.name
     if "username" in fields and body.username is not None and body.username != cred.username:
@@ -239,7 +280,7 @@ def update_credential(
         # username or secret then cannot invalidate the new one (design §8.8).
         cred.secret_version = Credential.secret_version + 1
         cred.status, cred.last_error = "unknown", None
-        reauth = True
+        reauth = username_changed = True
     if "expires_at" in fields:
         cred.expires_at = body.expires_at
     if body.secret is not None:
@@ -252,6 +293,10 @@ def update_credential(
     if reauth:
         # What failed with the old username or secret may now go through (design §9.5).
         job_service.forget_source_state(ctx.db, cred.id)
+    if token is not None:
+        # The proof calls the API with the token alone: a new username has not been
+        # tried with git yet, so the status stays unknown.
+        _enable_api(cred, token, False, checked=not username_changed)
     try:
         ctx.db.flush()
     except IntegrityError as exc:
@@ -272,6 +317,18 @@ def update_credential(
     )
     ctx.db.commit()
     return _credentials_out(ctx, [cred])[0]
+
+
+def _enable_api(
+    cred: Credential, token: TokenInfo, expiry_given: bool, *, checked: bool = True
+) -> None:
+    """Turn API integration on with what the inspection found (design §11.1)."""
+    if expiry_given:
+        raise unprocessable("the expiry comes from the platform while API integration is on")
+    cred.api_enabled = True
+    cred.expires_at = inspection_service.token_expiry(token)
+    if checked:
+        cred.status, cred.last_error, cred.last_checked_at = "valid", None, utcnow()
 
 
 def _inspection_out(task: inspection_service.Task) -> InspectionOut:

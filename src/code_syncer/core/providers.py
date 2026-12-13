@@ -45,6 +45,8 @@ def secret_digest(secret: str) -> str:
 class Provider(Protocol):
     kind: ClassVar[str]
     capabilities: ClassVar[frozenset[Capability]]
+    # The token scope that grants the whole platform API; None without an API (ADR-0020).
+    api_scope: ClassVar[str | None]
 
 
 @runtime_checkable
@@ -59,6 +61,7 @@ class WebhookCapable(Protocol):
 class GenericProvider:
     kind: ClassVar[str] = "generic"
     capabilities: ClassVar[frozenset[Capability]] = frozenset()
+    api_scope: ClassVar[str | None] = None
 
 
 class GitLabProvider:
@@ -71,6 +74,7 @@ class GitLabProvider:
     capabilities: ClassVar[frozenset[Capability]] = frozenset(
         {Capability.WEBHOOK, Capability.TOKEN_INSPECT}  # the API side runs on workers
     )
+    api_scope: ClassVar[str | None] = "api"
     EVENTS: ClassVar[dict[str, str]] = {"Push Hook": "push", "Tag Push Hook": "tag_push"}
 
     def verify(self, headers: Mapping[str, str], body: bytes, secret_hash: str) -> bool:
@@ -99,6 +103,16 @@ PROVIDERS: dict[str, Provider] = {p.kind: p for p in (GenericProvider(), GitLabP
 def provider_capabilities(kind: str) -> frozenset[Capability]:
     provider = PROVIDERS.get(kind)
     return provider.capabilities if provider is not None else frozenset()
+
+
+def api_capable(kind: str) -> bool:
+    """Whether credentials on this platform can have API integration (ADR-0020)."""
+    return Capability.TOKEN_INSPECT in provider_capabilities(kind)
+
+
+def full_api_scope(kind: str) -> str | None:
+    provider = PROVIDERS.get(kind)
+    return provider.api_scope if provider is not None else None
 
 
 def webhook_provider(kind: str) -> WebhookCapable | None:

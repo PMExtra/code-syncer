@@ -66,13 +66,35 @@ class Servers:
         )
         return str(out["id"])
 
+    def api_credential(self, secret: str = TOKEN) -> str:
+        """A GitLab token with API integration, proven by an inspection (ADR-0020)."""
+        task = inspect(self.p, {"git_server_id": self.id["gitlab"], "secret": secret, "api": True})
+        assert run(self.p, task["id"])["status"] == "succeeded"
+        out = self.p.api.post(
+            self.p.t("/credentials"),
+            {
+                "name": f"gitlab-api-{secret[:4]}",
+                "git_server_id": self.id["gitlab"],
+                "username": GIT_USER,
+                "secret": secret,
+                "api_enabled": True,
+                "inspection_id": task["id"],
+            },
+            expect=201,
+        )
+        return str(out["id"])
 
-@pytest.fixture
-def servers(platform: Platform, git_server: GitHttpServer) -> Servers:
+
+def make_servers(platform: Platform, git_server: GitHttpServer) -> Servers:
     git_server.create_repo("src")
     git_server.api_tokens[TOKEN] = GITLAB_TOKEN
     platform.agent.client.heartbeat(0)  # the builtin worker is online
     return Servers(platform, git_server)
+
+
+@pytest.fixture
+def servers(platform: Platform, git_server: GitHttpServer) -> Servers:
+    return make_servers(platform, git_server)
 
 
 def inspect(p: Platform, body: dict[str, Any], expect: int = 202) -> Any:
@@ -101,7 +123,7 @@ def test_req_srv_05_unsaved_gitlab_token_is_inspected_on_a_worker(
     platform: Platform, servers: Servers, git_server: GitHttpServer
 ) -> None:
     p = platform
-    task = inspect(p, {"git_server_id": servers.id["gitlab"], "secret": TOKEN})
+    task = inspect(p, {"git_server_id": servers.id["gitlab"], "secret": TOKEN, "api": True})
     assert task["status"] == "pending" and task["token"] is None
     assert result(p, task["id"])["status"] == "pending"
 
@@ -119,12 +141,12 @@ def test_req_srv_05_unsaved_gitlab_token_is_inspected_on_a_worker(
 
     # No rotation scope.
     git_server.api_tokens[TOKEN] = {**GITLAB_TOKEN, "scopes": ["read_repository"]}
-    task = inspect(p, {"git_server_id": servers.id["gitlab"], "secret": TOKEN})
+    task = inspect(p, {"git_server_id": servers.id["gitlab"], "secret": TOKEN, "api": True})
     assert run(p, task["id"])["token"]["can_rotate"] is False
 
     # A self_rotate token without expiry.
     git_server.api_tokens[TOKEN] = {**GITLAB_TOKEN, "scopes": ["self_rotate"], "expires_at": None}
-    task = inspect(p, {"git_server_id": servers.id["gitlab"], "secret": TOKEN})
+    task = inspect(p, {"git_server_id": servers.id["gitlab"], "secret": TOKEN, "api": True})
     token = run(p, task["id"])["token"]
     assert token["can_rotate"] is True and token["expires_at"] is None
     assert TOKEN not in "".join(p.api.seen)
@@ -149,7 +171,7 @@ def test_req_srv_05_token_failures_are_classified(
         git_server.api_status = status
         if token is not None:
             git_server.api_tokens[TOKEN] = token
-        done = run(p, inspect(p, {"git_server_id": gitlab, "secret": secret})["id"])
+        done = run(p, inspect(p, {"git_server_id": gitlab, "secret": secret, "api": True})["id"])
         assert (done["status"], done["error_code"]) == ("failed", code), (secret, status, token)
         assert secret not in done["error_message"]
         messages[status] = done["error_message"]
@@ -195,7 +217,8 @@ def test_req_srv_06_inspected_expiry_is_written_to_the_saved_token(
     platform: Platform, servers: Servers, git_server: GitHttpServer
 ) -> None:
     p = platform
-    cred = servers.credential("gitlab")
+    cred = servers.api_credential()
+    git_server.api_tokens[TOKEN] = {**GITLAB_TOKEN, "expires_at": "2027-03-01"}
     done = run(p, inspect(p, {"credential_id": cred, "repo_path": "src.git"})["id"])
     assert done["status"] == "succeeded" and done["connected"] is True
     assert p.api.get(p.t(f"/credentials/{cred}"))["expires_at"].startswith("2027-03-01T00:00")
@@ -203,7 +226,7 @@ def test_req_srv_06_inspected_expiry_is_written_to_the_saved_token(
 
     # GitLab says 403: the token may be fine, its status stays.
     git_server.api_status = 403
-    done = run(p, inspect(p, {"credential_id": cred})["id"])
+    done = run(p, inspect(p, {"credential_id": cred, "api": True})["id"])
     assert done["error_code"] == "ACCESS_DENIED"
     row = cred_row(p, cred)
     assert row.status == "valid" and "403" in (row.last_error or "")
@@ -216,7 +239,7 @@ def test_req_srv_05_a_token_gitlab_will_not_describe_can_still_list(
     p = platform
     cred = servers.credential("gitlab")
     git_server.api_status = 403
-    done = run(p, inspect(p, {"credential_id": cred, "repo_path": "src.git"})["id"])
+    done = run(p, inspect(p, {"credential_id": cred, "repo_path": "src.git", "api": True})["id"])
     assert (done["status"], done["error_code"], done["connected"]) == (
         "failed",
         "ACCESS_DENIED",
@@ -230,7 +253,7 @@ def test_req_srv_05_a_token_gitlab_will_not_describe_can_still_list(
     git_server.api_status = None
     git_server.api_tokens.clear()
     listed = len(git_server.requests)
-    done = run(p, inspect(p, {"credential_id": cred, "repo_path": "src.git"})["id"])
+    done = run(p, inspect(p, {"credential_id": cred, "repo_path": "src.git", "api": True})["id"])
     assert (done["error_code"], done["connected"]) == ("AUTH_FAILED", None)
     assert len(git_server.requests) == listed + 1  # the API call alone
     assert cred_row(p, cred).status == "invalid"
@@ -242,7 +265,7 @@ def test_req_srv_03_result_for_a_changed_credential_is_not_recorded(
     """Like a stale AUTH_FAILED from a run (design §8.8)."""
     p = platform
     cred = servers.credential("gitlab")
-    task = inspect(p, {"credential_id": cred})
+    task = inspect(p, {"credential_id": cred, "api": True})
     git_server.api_tokens.clear()  # the old token stops working...
     p.api.call(
         "PATCH", p.t(f"/credentials/{cred}"), 200, json={"secret": "a-fresh-token-value"}
@@ -260,7 +283,9 @@ def test_req_srv_05_needs_an_online_worker_of_the_zone(
         for worker in db.scalars(select(Worker)):
             worker.last_seen_at = None
         db.commit()
-    out = inspect(p, {"git_server_id": servers.id["gitlab"], "secret": TOKEN}, expect=409)
+    out = inspect(
+        p, {"git_server_id": servers.id["gitlab"], "secret": TOKEN, "api": True}, expect=409
+    )
     assert out["error_code"] == "NO_WORKER"
     assert inspection_service.store.tasks == {}
 
@@ -269,7 +294,7 @@ def test_req_srv_05_tasks_expire_and_late_reports_are_refused(
     platform: Platform, servers: Servers
 ) -> None:
     p = platform
-    task = inspect(p, {"git_server_id": servers.id["gitlab"], "secret": TOKEN})
+    task = inspect(p, {"git_server_id": servers.id["gitlab"], "secret": TOKEN, "api": True})
     work = p.agent.client.claim_work(0, 0, 2).credential_tasks
     assert [w.task_id for w in work] == [task["id"]]
     assert result(p, task["id"])["status"] == "running"
@@ -285,7 +310,7 @@ def test_req_srv_05_tasks_expire_and_late_reports_are_refused(
     assert result(p, task["id"])["status"] == "expired"
 
     # A forged lease is refused as well.
-    other = inspect(p, {"git_server_id": servers.id["gitlab"], "secret": TOKEN})
+    other = inspect(p, {"git_server_id": servers.id["gitlab"], "secret": TOKEN, "api": True})
     p.agent.client.claim_work(0, 0, 2)
     with pytest.raises(LeaseLost):
         p.agent.client.report_credential_task(
@@ -318,14 +343,14 @@ def test_req_srv_05_requests_are_validated_and_bounded(
     )
 
     monkeypatch.setattr(inspection_service, "MAX_PER_TEAM", 2)
-    inspect(p, {"git_server_id": gitlab, "secret": TOKEN})
-    out = inspect(p, {"git_server_id": gitlab, "secret": TOKEN}, expect=429)
+    inspect(p, {"git_server_id": gitlab, "secret": TOKEN, "api": True})
+    out = inspect(p, {"git_server_id": gitlab, "secret": TOKEN, "api": True}, expect=429)
     assert out["error_code"] == "TOO_MANY_REQUESTS"
 
     # Finished results count toward the overall bound until they are dropped.
     p.agent.credential_task_once()
     monkeypatch.setattr(inspection_service, "MAX_STORED", 2)
-    inspect(p, {"git_server_id": gitlab, "secret": TOKEN}, expect=429)
+    inspect(p, {"git_server_id": gitlab, "secret": TOKEN, "api": True}, expect=429)
 
 
 def test_req_srv_05_server_access_is_required(platform: Platform, servers: Servers) -> None:
@@ -335,5 +360,5 @@ def test_req_srv_05_server_access_is_required(platform: Platform, servers: Serve
         f"/api/v1/admin/git-servers/{servers.id['gitlab']}/team-access",
         {"team": "alpha", "access": "visible"},
     )
-    inspect(p, {"git_server_id": servers.id["gitlab"], "secret": TOKEN}, expect=422)
+    inspect(p, {"git_server_id": servers.id["gitlab"], "secret": TOKEN, "api": True}, expect=422)
     inspect(p, {"credential_id": cred}, expect=422)

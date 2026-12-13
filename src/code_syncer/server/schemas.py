@@ -202,6 +202,7 @@ class TeamGitServerOut(BaseModel):
     ssh_url: str | None
     zone_id: str
     access: Access
+    api_capable: bool = False  # credentials here can have API integration (ADR-0020)
 
 
 class TeamAccessIn(BaseModel):
@@ -275,6 +276,9 @@ class CredentialIn(BaseModel):
     username: str = ""
     secret: str = Field(min_length=1, max_length=20000)
     expires_at: AwareDatetime | None = None
+    # Turning API integration on needs an inspection of this token (ADR-0020).
+    api_enabled: bool = False
+    inspection_id: str | None = None
 
 
 class CredentialUpdate(BaseModel):
@@ -282,6 +286,8 @@ class CredentialUpdate(BaseModel):
     username: str | None = None
     secret: str | None = Field(default=None, min_length=1, max_length=20000)
     expires_at: AwareDatetime | None = None
+    api_enabled: bool | None = None
+    inspection_id: str | None = None
 
 
 class CredentialOut(OrmModel):
@@ -292,6 +298,7 @@ class CredentialOut(OrmModel):
     git_server_id: str
     kind: str
     username: str
+    api_enabled: bool
     status: str
     last_checked_at: datetime | None
     last_error: str | None
@@ -310,6 +317,9 @@ class InspectionIn(BaseModel):
     username: str = ""
     secret: str | None = Field(default=None, min_length=1, max_length=20000)
     repo_path: str | None = Field(default=None, min_length=1, max_length=500)
+    # Call the platform API: unsaved credentials default to no, saved ones to their
+    # api_enabled (design §11.1).
+    api: bool | None = None
 
     @model_validator(mode="after")
     def _one_credential(self) -> InspectionIn:

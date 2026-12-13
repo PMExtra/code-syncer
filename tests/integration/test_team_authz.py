@@ -103,7 +103,8 @@ class World:
 
     def inspection_body(self) -> dict[str, Any]:
         self.p.agent.client.heartbeat(0)  # an online worker covers the zone
-        return {"credential_id": self.credential_id}
+        # Through the platform API: the credential does not use it yet (ADR-0020).
+        return {"credential_id": self.credential_id, "api": True}
 
     def new_inspection(self) -> str:
         body = self.inspection_body()

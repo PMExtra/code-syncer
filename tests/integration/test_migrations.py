@@ -12,7 +12,18 @@ from sqlalchemy import insert, select, update
 
 from code_syncer.server.db import make_engine
 from code_syncer.server.migrate import alembic_config, upgrade
-from code_syncer.server.models import Base, Run, RunTrigger, SyncJob, Team, utcnow
+from code_syncer.server.models import (
+    Base,
+    Credential,
+    GitServer,
+    JobRemote,
+    Run,
+    RunTrigger,
+    SyncJob,
+    Team,
+    Zone,
+    utcnow,
+)
 
 
 def test_migrations_match_the_models(database_url: str, tmp_path: Path) -> None:
@@ -96,5 +107,56 @@ def test_0007_upgrades_and_downgrades_with_runs_req_aud_07(
             command.downgrade(cfg, "0006")
         with engine.connect() as connection:
             assert connection.scalar(select(RunTrigger.run_id)) == "r"
+    finally:
+        engine.dispose()
+
+
+def test_0008_round_trip_with_a_credential_in_use_adr_0020(
+    database_url: str, tmp_path: Path
+) -> None:
+    """Credentials that job remotes point to survive 0008 down and up again."""
+    (tmp_path / "data").mkdir(exist_ok=True)
+    engine = make_engine(database_url)
+    cfg = alembic_config(str(engine.url))
+    try:
+        upgrade(engine)
+        with engine.begin() as connection:
+            connection.execute(insert(Team).values(id="t", slug="t", name="T"))
+            connection.execute(insert(Zone).values(id="z", name="z"))
+            connection.execute(
+                insert(GitServer).values(id="s", name="s", provider="gitlab", zone_id="z")
+            )
+            connection.execute(
+                insert(Credential).values(
+                    id="c",
+                    team_id="t",
+                    git_server_id="s",
+                    name="c",
+                    kind="token",
+                    secret_ciphertext=b"x",
+                    key_version=1,
+                    api_enabled=True,
+                )
+            )
+            connection.execute(insert(SyncJob).values(id="j", team_id="t", name="j"))
+            connection.execute(
+                insert(JobRemote).values(
+                    id="r",
+                    job_id="j",
+                    role="source",
+                    name="r",
+                    git_server_id="s",
+                    repo_path="a.git",
+                    credential_id="c",
+                )
+            )
+        with engine.begin() as connection:
+            cfg.attributes["connection"] = connection
+            command.downgrade(cfg, "0007")
+        upgrade(engine)
+        with engine.connect() as connection:
+            # Back with the switch off, as every credential starts (design §11.1).
+            assert connection.scalar(select(Credential.api_enabled)) is False
+            assert connection.scalar(select(JobRemote.credential_id)) == "c"
     finally:
         engine.dispose()

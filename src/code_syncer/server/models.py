@@ -23,6 +23,7 @@ from sqlalchemy import (
     Text,
     TypeDecorator,
     UniqueConstraint,
+    false,
     text,
 )
 from sqlalchemy.engine import Dialect
@@ -218,6 +219,8 @@ class Credential(Base):
     key_version: Mapped[int] = mapped_column(Integer)
     # Bumped whenever the secret or username changes (design §8.8).
     secret_version: Mapped[int] = mapped_column(Integer, default=1, server_default="1")
+    # Whether the platform API is used with this credential (ADR-0020, design §11.1).
+    api_enabled: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false())
     status: Mapped[str] = mapped_column(String(20), default="unknown")
     last_checked_at: Mapped[datetime | None]
     last_error: Mapped[str | None] = mapped_column(Text)

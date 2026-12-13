@@ -26,7 +26,7 @@ from code_syncer.core.protocol import (
     RemoteSpec,
     TokenInfo,
 )
-from code_syncer.core.providers import Capability, provider_capabilities
+from code_syncer.core.providers import api_capable, full_api_scope, secret_digest
 from code_syncer.server.errors import ApiError, unprocessable
 from code_syncer.server.models import Credential, GitServer, Worker, new_id, utcnow
 from code_syncer.server.security import constant_time_equals, generate_token
@@ -64,6 +64,10 @@ class Task:
     repo_path: str | None
     credential_id: str | None  # a saved credential being tested
     secret_version: int | None
+    # What an unsaved credential was: an API integration proof must match it (§11.1).
+    git_server_id: str = ""
+    kind: str = ""
+    secret_digest: str | None = None
     id: str = field(default_factory=new_id)
     created_at: datetime = field(default_factory=utcnow)
     deadline: float = field(default_factory=lambda: time.monotonic() + TASK_SECONDS)
@@ -197,16 +201,19 @@ def create(ctx: TeamContext, body: InspectionIn, vault: Vault) -> Task:
         server = _usable_server(ctx, cred.git_server_id)
         kind, username, version = cred.kind, cred.username, cred.secret_version
         secret = vault.decrypt(cred.secret_ciphertext, cred.key_version, f"credential:{cred.id}")
+        saved_api, digest = cred.api_enabled and api_capable(server.provider), None
     else:
         assert body.git_server_id is not None and body.secret is not None  # noqa: S101
         server = _usable_server(ctx, body.git_server_id)
         kind, username, version, secret = body.kind, body.username, None, body.secret
+        saved_api, digest = False, secret_digest(body.secret)
     if kind not in SUPPORTED_CREDENTIAL_KINDS:
         raise unprocessable(f"credential kind {kind} is not supported yet")
     repo_path = normalize_repo_path(body.repo_path) if body.repo_path is not None else None
-    inspect_token = kind == "token" and Capability.TOKEN_INSPECT in provider_capabilities(
-        server.provider
-    )
+    # The platform API only for credentials that use it, or are about to (ADR-0020).
+    inspect_token = body.api if body.api is not None else saved_api
+    if inspect_token and not (kind == "token" and api_capable(server.provider)):
+        raise unprocessable("API integration needs a token on a platform with an API")
     if not inspect_token and repo_path is None:
         raise unprocessable("nothing to check without a repository path for this credential")
     if not _online_worker(ctx.db, server.zone_id):
@@ -226,9 +233,57 @@ def create(ctx: TeamContext, body: InspectionIn, vault: Vault) -> Task:
         repo_path=repo_path,
         credential_id=body.credential_id,
         secret_version=version,
+        git_server_id=server.id,
+        kind=kind,
+        secret_digest=digest,
     )
     store.add(task)
     return task
+
+
+def api_proof(
+    ctx: TeamContext,
+    inspection_id: str | None,
+    server: GitServer,
+    kind: str,
+    *,
+    secret: str | None = None,
+    credential: Credential | None = None,
+) -> TokenInfo:
+    """The token an inspection found fit for API integration (ADR-0020, design §11.1).
+
+    The inspection must have called the platform API on exactly the token being saved:
+    ``secret`` for a new one, else the current secret of ``credential``.
+    """
+    scope = full_api_scope(server.provider)
+    if kind != "token" or not api_capable(server.provider) or scope is None:
+        raise unprocessable("API integration needs a token on a platform with an API")
+    task = store.get(ctx.team_id, inspection_id) if inspection_id else None
+    if task is None:
+        raise unprocessable("API integration needs a recent inspection of this token")
+    if secret is not None:
+        same = (
+            task.credential_id is None
+            and task.git_server_id == server.id
+            and task.kind == kind
+            and task.secret_digest is not None
+            and constant_time_equals(task.secret_digest, secret_digest(secret))
+        )
+    else:
+        same = (
+            credential is not None
+            and task.credential_id == credential.id
+            and task.secret_version == credential.secret_version
+        )
+    if not same:
+        raise unprocessable("the inspection was not of the token being saved")
+    report = task.report
+    token = report.token if report is not None else None
+    if task.status != "succeeded" or not task.inspect_token or token is None:
+        raise unprocessable("API integration needs an inspection that reached the platform API")
+    if scope not in token.scopes:
+        raise unprocessable(f"API integration needs a token with the {scope} scope")
+    return token
 
 
 # ---- the worker side --------------------------------------------------------
@@ -316,8 +371,13 @@ def _record(db: Session, task: Task, body: CredentialTaskReport) -> bool:
             forget_source_state(db, cred.id)  # what it failed on can now be synced
         cred.status = "valid"
         cred.last_error = body.error_message or None
-        if body.token is not None:
+        if body.token is not None and cred.api_enabled:
+            # Only a credential using the API takes its expiry from it (ADR-0020).
             cred.expires_at = token_expiry(body.token)
+            scope = full_api_scope(task.provider)
+            if scope is not None and scope not in body.token.scopes:
+                cred.last_error = f"API integration needs the {scope} scope; the token lacks it"
+
     else:
         cred.last_error = body.error_message or str(body.error_code)
     return True
