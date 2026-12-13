@@ -31,6 +31,7 @@
 | [ADR-0021](./0021-notification-delivery.md) | 通知的投递与地址白名单 | 已接受 |
 | [ADR-0022](./0022-ssh-transport.md) | SSH 传输 | 已接受 |
 | [ADR-0023](./0023-lfs-sync.md) | LFS 对象同步 | 已接受 |
+| [ADR-0024](./0024-packaging.md) | 交付：离线安装包与容器镜像 | 已接受 |
 
 ## 模板
 

@@ -25,6 +25,24 @@ Code Syncer 是一个自托管的 Git 同步中继平台。它运行在能够同
 `archive/v1` 分支。正在实现 M1 纵向切片：一体化部署、本地登录、HTTPS Token 凭据、
 映射规则、手动触发、配置版本与 Ref 结果，以及最小 REST API。
 
+## 安装
+
+离线安装包与容器镜像的内容、主机要求与升级方式见
+[技术设计第 18 节](./docs/design.md#18-交付与安装)与
+[ADR-0024](./docs/adr/0024-packaging.md)。安装包解压后以 root 运行：
+
+```sh
+./install.sh
+systemctl enable --now code-syncer-all-in-one   # 或 code-syncer-server / code-syncer-worker
+```
+
+构建安装包（在开发容器中，需要访问互联网下载固定版本的 Python 运行时与 git-lfs）：
+
+```sh
+packaging/build.sh        # 输出到 dist/
+packaging/smoke.sh        # 在断网容器中验证（在宿主机运行，需要 Docker）
+```
+
 ## 开发
 
 需要 Python ≥ 3.15、[uv](https://docs.astral.sh/uv/) 与 `git` ≥ 2.32。

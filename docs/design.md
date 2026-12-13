@@ -1612,7 +1612,7 @@ Server 的网络相关配置（配置方式见第 17 节）：
 | 部署配置 | pydantic-settings（YAML 文件与环境变量，见第 17 节） |
 | 前端 | Vue 3 + TypeScript + Vite，构建为静态 SPA，由 Server 托管 |
 | 质量门禁 | `ruff format`、`ruff check`、`mypy --strict`、`pytest`、`markdownlint`；前端 `vue-tsc`、ESLint、Vitest |
-| 交付 | 容器镜像；离线安装包（Python 运行时、wheel 与依赖、前端静态资源） |
+| 交付 | 容器镜像；离线安装包（Python 运行时、依赖、前端静态资源、git-lfs），见第 18 节 |
 
 ```text
 src/code_syncer/
@@ -1771,3 +1771,84 @@ docs/        需求、设计、ADR
   同一个文件可以同时包含两部分，各入口忽略与自己无关的部分。
 - `all-in-one` 的内置 Worker 不读取 `worker.*`：它连接本机地址（第 10.1 节），
   缓存放在数据目录下。
+
+## 18. 交付与安装
+
+（`REQ-NFR-01`、`ADR-0024`）
+
+### 18.1 离线安装包
+
+每个架构（`x86_64`、`aarch64`）一个 `code-syncer-<版本>-linux-<架构>.tar.gz`，
+附 `SHA256SUMS`。解压后的目录：
+
+| 路径 | 内容 |
+| --- | --- |
+| `bin/code-syncer` | 入口脚本：把 `libexec` 放在 `PATH` 最前，以 `-I` 运行自带 Python 的 `code_syncer` |
+| `python/` | CPython 3.15（python-build-standalone），已装入全部依赖与 `code_syncer` |
+| `libexec/git-lfs` | git-lfs 官方二进制 |
+| `systemd/` | `code-syncer-server`、`code-syncer-worker`、`code-syncer-all-in-one` 三个单元 |
+| `config.example.yaml` | 示例配置 |
+| `install.sh` | 安装脚本 |
+| `licenses/` | Python 运行时及其静态链接的库（OpenSSL、SQLite 等）与 git-lfs 的许可证；Python 依赖的许可证在各自的 `dist-info` 中 |
+
+- 主机要求：Linux，glibc ≥ 2.28；运行 Worker（含一体化）的主机安装 git ≥ 2.32
+  与 OpenSSH 客户端（发行版软件包）。
+- 安装包中的文件不可被组或其他用户写入；构建可复现（文件按名排序、时间取最后
+  一次提交、标准库与依赖的字节码预先编译并按源码哈希校验、不记录构建路径与
+  时间）。
+- `install.sh`（root 运行，可重复执行，也可从已安装的版本目录运行）：
+  - 复制到 `/opt/code-syncer/releases/<版本>`（属主 root，组与其他用户不可写，
+    同版本重装时先移开旧目录再换入），`/opt/code-syncer/current` 指向它；
+  - 不受 root 的 umask 影响，服务用户总能读取安装的文件；
+  - 创建系统用户与同名组 `code-syncer`（已存在时沿用，并确保用户属于该组）；
+  - 主机角色（`server` 或 `worker`）在首次安装时记入 `/etc/code-syncer/role`，
+    之后的安装沿用；与记录不符的 `--worker` / `--server`、无效的角色记录，以及
+    仍有 `master_key` 的 `worker` 主机均被拒绝；
+  - `current` 指向更新的版本时拒绝安装（不支持降级）；
+  - `/etc/code-syncer`（`root:code-syncer`，`0750`）下不存在时创建
+    `config.yaml`（来自示例）与 `master_key`（32 字节随机数的 base64，`0640`）；
+    已存在的文件不覆盖；
+  - 按角色创建 `/var/lib/code-syncer` 或 `/var/cache/code-syncer`；
+  - 安装 systemd 单元并 `daemon-reload`，不启用、不启动；
+  - `worker` 角色（`--worker`）用于独立 Worker 主机：不创建主密钥（Worker 不持有
+    主密钥）。主密钥对服务组可读，因此不在同一主机上同时运行 Server 与独立
+    Worker 单元（需要时用一体化）；
+  - 选项 `--no-systemd` 跳过单元（如容器内或非 systemd 主机）。
+- 单元以 `code-syncer` 用户运行，配置为 `/etc/code-syncer/config.yaml`，数据目录
+  `/var/lib/code-syncer`（`StateDirectory`），独立 Worker 的缓存
+  `/var/cache/code-syncer`（`CacheDirectory`）。启用 `NoNewPrivileges`、
+  `ProtectSystem=strict`、`ProtectHome`、`PrivateTmp` 等加固。一体化单元与
+  Server、Worker 单元互斥（`Conflicts`）。
+- 服务进程把 SIGTERM（`systemctl stop`、`docker stop`）当作 Ctrl+C 处理，Worker
+  按第 9.3 节停止；一体化先停止内置 Worker 并等它报告被中断的运行（至多约 15
+  秒），再停止 Server；Worker 与一体化单元的 `TimeoutStopSec` 为 90 秒，并设置
+  `KillMode=mixed`：systemd 只向服务进程发送 SIGTERM，Git 进程由 Worker 自己
+  结束，否则被 systemd 直接终止的 Git 会让运行记为普通的 Git 失败，而不是
+  被中断。
+- 升级：运行新版本的 `install.sh` 后重启服务；数据库迁移在启动时执行。不支持
+  降级，升级前备份数据目录（或 PostgreSQL 数据库）。旧版本目录不自动删除。
+
+### 18.2 容器镜像
+
+- 基于 `python:3.15-slim-trixie`（基础镜像按标签与摘要固定）；git、git-lfs、
+  OpenSSH 客户端来自 Debian 软件源；以 UID 10001 运行；`/data` 为数据目录卷；
+  暴露 8080；健康检查访问环境变量 `HEALTHCHECK_URL`（默认
+  `http://127.0.0.1:8080/healthz`，改端口或启用原生 TLS 时相应设置；运行独立
+  Worker 时用 `--no-healthcheck`）。
+- 入口经 `tini` 启动，回收停止的运行留下的子进程并转发 SIGTERM；停止时给足时间
+  （`docker stop --time 60`）。
+- 默认命令 `all-in-one --data-dir /data --host 0.0.0.0`；主密钥通过
+  `CODE_SYNCER_MASTER_KEY_FILE` 指向挂载的机密文件。
+- 离线环境用 `docker save` 导出、`docker load` 导入。
+
+### 18.3 构建与验证
+
+- `packaging/build.sh` 在开发容器中运行：构建前端与 wheel，按 `uv.lock` 导出带
+  哈希的依赖清单，下载并校验 `packaging/versions.env` 中固定版本与 SHA-256 的
+  Python 运行时与 git-lfs，用 `uv pip install --target` 按目标架构的
+  manylinux_2_28 安装依赖，打包两种架构，输出到 `dist/`。
+- `packaging/smoke.sh` 在断网容器中验证每个安装包（Rocky Linux 8 与 Debian 13，
+  两种架构）：在严格的 umask 下运行 `install.sh --no-systemd`，检查重复安装、
+  角色与降级保护、文件权限，以 `code-syncer` 用户启动一体化服务，检查
+  `/healthz`、初始管理员登录、内置 Worker 上线、`git lfs version`，以及 SIGTERM
+  后正常退出。
