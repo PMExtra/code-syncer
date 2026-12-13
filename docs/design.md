@@ -238,9 +238,11 @@ erDiagram
 | `RunTrigger` | `run_id`, `type`, `actor_user_id`, `refs[]`, `detail`, `created_at` | `type ∈ manual / poll / webhook / reconcile / retry / config` |
 | `RefResult` | `run_id`, `target_remote_id`, `rule_key`, `source_ref`, `source_sha`, `target_ref`, `old_sha`, `new_sha`, `action`, `status`, `reason_code`, `message`, `scanned_at` | 历史记录，每次运行每个 ref 一行，含 `noop`；见第 8.4、14.3 节 |
 | `RefState` | `job_id`, `target_remote_id`, `target_ref`, `rule_key`, `source_ref`, `source_sha`, `target_sha`, `action`, `status`, `reason_code`, `scanned_at`, `last_run_id`, `changed_at` | 每个目标 ref 的最新状态，`(target_remote_id, target_ref)` 唯一；`status` 比 Ref 结果多一个 `invalid`；见第 14.4 节 |
-| `NotifyChannel` | `team_id`, `kind`, `config_ciphertext`, `enabled` | `kind ∈ webhook / wecom / dingtalk / feishu / email` |
+| `NotifyChannel` | `team_id?`, `name`, `kind`, `config_ciphertext`, `key_version`, `enabled`, `last_delivery_at`, `last_delivery_result`, `deleted_at` | `kind ∈ webhook / wecom / dingtalk / feishu`；`team_id` 为空为平台渠道（`ADR-0021`） |
 | `NotifySubscription` | `channel_id`, `job_id?`, `events[]` | `job_id` 为空表示全团队 |
-| `NotifyState` | `team_id?`, `subject_type`, `subject_id`, `event`, `fingerprint`, `last_sent_at`, `suppressed_count` | 故障类事件的静默状态，见第 13 节 |
+| `NotifyState` | `subject_type`, `subject_id`, `event`, `fingerprint`, `last_sent_at`, `suppressed_count` | 故障类事件的静默状态，见第 13.2 节 |
+| `NotifyOutbox` | `channel_id`, `event`, `payload`, `status`, `attempts`, `next_attempt_at`, `created_at`, `sent_at`, `last_error` | `status ∈ pending / sent / dropped`；见第 13.4 节 |
+| `PlatformSetting` | `key`, `value`, `updated_at` | 平台级设置，例如通知地址白名单（`ADR-0021`） |
 | `AuditLog` | `team_id?`, `actor_user_id?`, `action`, `object_type`, `object_id`, `before`, `after`, `created_at` | `team_id` 为空表示平台级操作 |
 
 ### 4.3 关键约束
@@ -931,6 +933,8 @@ sequenceDiagram
 - 检测请求可以用 `api` 指定是否调用平台 API：未保存的凭据默认不调用；已保存的
   凭据默认按其 `api_enabled`，也可以在开启之前显式要求调用，此时只写回状态，
   不写回到期时间。
+- 以后通过平台 API 注册 Webhook 等功能，同样只对开启的凭据可用；接收 Webhook
+  不受开关影响（`ADR-0020`）。
 - 迁移：已有凭据一律为未开启。没有生产数据，不做自动判断；M2 中以"用户名/密码"
   类型保存的 GitLab Token 可以改为 Token 类型重新创建。
 
@@ -1134,30 +1138,96 @@ Server 的网络相关配置（配置方式见第 17 节）：
 
 ## 13. 通知
 
-（`REQ-NTF-01` ~ `REQ-NTF-04`）
+（`REQ-NTF-01` ~ `REQ-NTF-04`、`ADR-0021`）
 
-- **发送方**：只有 Server 发送通知。Worker 上报运行与凭据任务结果，
-  Server 据此产生事件，写入通知发件箱表，由后台循环异步发送，失败时重试。
-- **事件分类**：
-  - 故障类：运行失败、凭据失效、凭据即将到期、轮转失败、轮转结果未知、
-    Worker 离线、长时间无可用 Worker、Worker 版本不兼容；
-  - 恢复类：运行恢复；
-  - 变更类：强制覆盖、删除。
-- **故障去重**：键为 `(主体, 事件, 故障特征)`，主体为作业、凭据或 Worker。
-  运行失败的故障特征由失败项的 `(目标仓库, 目标 ref, 错误码)` 集合与运行级错误码
-  计算哈希得到。相同的键在静默期（默认 24 小时）内只发送一次，期间累计
-  `suppressed_count`；故障特征变化即视为新故障，立即发送。
-- **恢复**：恢复事件立即发送，并清除该主体的全部 `NotifyState`。
-- **变更类事件**不去重，只参与聚合。
-- **聚合**：每个渠道的第一条待发通知进入发件箱后开始计时，聚合窗口（默认 1 分钟）
-  结束时把该渠道的全部待发通知合并为一条消息发送。
-- **接收人**：凭据类事件发送到订阅了该事件的团队渠道；邮件渠道（P1）的收件人为
-  团队所有者与维护者。平台事件发送到平台级渠道，收件人为平台管理员。
-- **代理**：HTTP 类渠道使用默认读取环境变量的 HTTP 客户端，遵循
-  `HTTP_PROXY` / `HTTPS_PROXY` / `NO_PROXY`；SMTP 直连配置的服务器，不使用代理。
-- IM 机器人（企业微信、钉钉、飞书）是通用 Webhook 的预置消息模板。
-- **链接**：消息中指向作业、运行等页面的超链接由 `SERVER_URL` 生成（第 12.1 节）；
-  未配置 `SERVER_URL` 时消息不带链接。
+### 13.1 事件
+
+| 事件 | 分类 | 主体 | 产生时机 |
+| --- | --- | --- | --- |
+| `run_failed` | 故障 | 作业 | 非试运行的运行以 `failed` 或 `partial` 结束，且不再自动重试（第 9.4 节） |
+| `run_recovered` | 恢复 | 作业 | 运行结束后作业已没有未解决的失败项（见下文），且此前通知过故障 |
+| `ref_force_updated` | 变更 | 作业 | 运行中有 ref 被成功强制覆盖 |
+| `ref_deleted` | 变更 | 作业 | 运行中有 ref 被成功删除 |
+| `credential_invalid` 等 | 故障 | 凭据 | 见第 11 节（凭据事件切片实现） |
+| `worker_offline` 等 | 故障 | Worker | 见第 10 节（平台事件，Worker 运维切片实现） |
+
+- 事件在产生它的事务中生成：运行结束（`complete`）时判断，与运行结果一同提交。
+- 一次运行最多产生一条 `run_failed` 或 `run_recovered`，以及每种变更事件各一条
+  （列出该次涉及的 ref）。
+- 自动重试中的失败不通知：只有本轮重试结束后才通知，避免网络抖动产生的噪声。
+  此前没有通知过故障时，重试成功不产生任何通知。
+- 限定范围的运行（Webhook、手动指定 ref 或自动重试，`scope` 为源 ref 列表）
+  只检查部分 ref。作业的故障状态因此按失败项记录（第 13.2 节），每次运行结束时
+  只更新它检查到的部分：
+  - 运行级错误（如源仓库不可达）说明这次运行没有检查任何 ref：未解决项保留，
+    并加上该错误。
+  - 否则运行检查了 `scope` 内的源 ref 以及所有目标仓库本身（源 ref 为空的
+    目标级失败项）：这些未解决项以本次结果替换，`scope` 外的保持不变；
+    全量运行检查全部。某目标仓库的目标级失败消失时，同时清除该仓库上原因码
+    相同的各 ref 失败项（目标不可达时其上每个 ref 都会以同一原因失败）。
+  - 随后会自动重试的运行同样更新它检查到的部分（重试只覆盖失败的 ref，
+    本次已通过的 ref 不会再被检查），但不判断恢复，也不通知失败。
+  - 未解决项清空时产生 `run_recovered`。分几次推送分别修好各个 ref，最后一次
+    成功后即恢复；只靠 Webhook 触发的作业同样如此。
+  - 失败时，若未解决项与运行级错误都已在本次故障通知过的范围内，视为同一故障
+    （受静默期约束）；出现未通知过的失败项或错误时为新故障，立即通知。修好后
+    再次失败的 ref 仍属已通知过的范围，不会绕过静默期。
+
+### 13.2 去重与恢复
+
+- 故障类事件按 `(主体类型, 主体, 事件)` 保存 `NotifyState`：`fingerprint`、
+  `last_sent_at`、`suppressed_count` 与明细 `detail`。`run_failed` 的明细记录
+  失败项 `(源 ref, 目标仓库, 目标 ref, 原因码)` 与运行级错误码，分两组：
+  本次故障已通知过的（`known`）与尚未解决的（`outstanding`），规则见第 13.1 节。
+  `fingerprint` 为 `known` 的 SHA-256，便于排查。
+- 新的故障事件：没有状态，或出现 `known` 之外的失败项或错误时立即发送，
+  当前未解决项并入 `known`，计数归零；属于 `known` 时，距 `last_sent_at`
+  超过静默期（`notifications.quiet_hours`，默认 24 小时）才再次发送，消息附带
+  "期间又发生 N 次"，否则只累加 `suppressed_count`。
+- 恢复事件只在该主体存在故障状态且未解决项清空时产生，立即进入发件箱，
+  并删除该主体的全部状态。
+- 变更类事件不去重。
+
+### 13.3 渠道与订阅
+
+- `NotifyChannel` 属于一个团队（`team_id` 为空为平台渠道，见 `ADR-0021`）。
+  类型：
+  - `webhook`：POST JSON；配置了签名密钥时带 `X-Code-Syncer-Timestamp` 与
+    `X-Code-Syncer-Signature: sha256=<hex>`（对 `<timestamp>.<body>` 做
+    HMAC-SHA256）。
+  - `wecom`（企业微信群机器人）、`dingtalk`（钉钉自定义机器人，可选加签）、
+    `feishu`（飞书自定义机器人，可选签名校验）：使用各自的消息格式，
+    按其返回的错误码判断成败。
+  - 邮件（P1）不在本阶段实现。
+- 渠道配置（地址与签名密钥）加密存储；接口返回 `url_hint` 与 `has_secret`，
+  不返回明文。`url_hint` 只保留协议、主机与端口，路径以 `/…` 代替：路径、
+  查询参数与用户信息都可能含有密钥（如飞书机器人的令牌在路径中）。
+- 订阅属于渠道：每条订阅为"作业（空表示全团队）+ 事件列表"。渠道接收与其任一
+  订阅匹配的事件。删除作业不删除订阅，界面显示该作业已删除。
+- 地址须满足 `ADR-0021` 的约束；白名单在保存渠道与每次发送时检查。
+
+### 13.4 投递
+
+- 发件箱（`NotifyOutbox`）一行对应一个渠道的一条通知。事件按当时的渠道与订阅
+  展开为发件箱行，之后修改订阅不影响已生成的通知。
+- 独立的通知线程每 5 秒检查一次：某渠道最早的待发通知已等待满聚合窗口
+  （`notifications.batch_seconds`，默认 60 秒；`0` 表示不等待）时，把该渠道
+  全部到期的待发通知合并为一条消息发送。合并后的消息超出渠道长度上限时截断，
+  并注明省略的条数。
+- 发送失败（网络错误、非 2xx、机器人返回错误码）按 1、2、4、8、16 分钟退避重试，
+  共 5 次（连同首次共 6 次尝试），之后标记为放弃。尝试次数按通知各自计算：
+  加入同一批次的新通知不继承其他通知已用的次数。渠道记录最近一次投递的时间与
+  结果，供界面显示。
+- 每条消息从建立连接到读完响应总共不超过 10 秒（`ADR-0021`；域名解析受系统
+  解析器自身的超时约束）。地址无法解析等非网络错误同样按发送失败处理，
+  不会让通知停留在待发状态。
+- 长度上限按 UTF-8 字节计：企业微信 2000（其上限 2048），钉钉、飞书 18000，
+  通用 Webhook 的 `text` 字段 60000。单条通知本身超长时截断并注明。
+- 渠道被停用或删除后，其待发通知直接放弃。
+- 消息文字为中文；指向作业、运行的链接由 `SERVER_URL` 生成（第 12.1 节），
+  未配置时不带链接。
+- 代理：HTTP 客户端读取 `HTTP_PROXY` / `HTTPS_PROXY` / `NO_PROXY`。
+- "发送测试消息"同步发送一条测试通知并返回结果，不经过发件箱与聚合。
 
 ## 14. 配置版本与审计数据
 
@@ -1196,6 +1266,7 @@ Server 的网络相关配置（配置方式见第 17 节）：
 | 执行日志 | `has_changes = true` | 1 年 | `retention.log_days` |
 | 执行日志 | `has_changes = false` | 随运行记录删除 | — |
 | 操作审计 | — | 1 年 | `retention.audit_days` |
+| 通知发件箱 | 已发送或已放弃 | 7 天 | — |
 | 配置版本 | 被保留的运行引用，或为当前版本 | 随引用方保留 | — |
 | 配置版本 | 其余 | 与操作审计相同（1 年） | `retention.audit_days` |
 | Ref 当前状态 | — | 不按时间清理，见第 14.4 节 | — |
@@ -1297,7 +1368,7 @@ Server 的网络相关配置（配置方式见第 17 节）：
 | 运行 | `/teams/{team}/runs`、`/runs/{id}`、`/runs/{id}/results`（游标分页）、`/runs/{id}/log`、`POST /runs/{id}/cancel` |
 | Ref 状态 | `/teams/{team}/jobs/{id}/refs`（游标分页，可按目标仓库与结论筛选） |
 | 审计 | `/teams/{team}/changes`（变更历史，游标分页）、`/teams/{team}/audit-logs` |
-| 通知 | `/teams/{team}/notify-channels`、`/teams/{team}/notify-subscriptions` |
+| 通知 | `/teams/{team}/notify-channels`（订阅随渠道读写；`POST /notify-channels/{id}/test` 发送测试消息）、`/admin/notify-settings`（地址白名单） |
 | Webhook 接收 | `POST /hooks/{provider}/{public_id}`（不在 `/api/v1` 下） |
 | Worker | `/worker/v1/*`（见第 10 节） |
 
@@ -1358,6 +1429,10 @@ Server 的网络相关配置（配置方式见第 17 节）：
     由用户选填到期日期。
   - 已保存的凭据可以随时测试连接，结果按第 11.1 节写回凭据。
   - 到期提醒（M3）与自动轮转（`REQ-SRV-07`，P1）实现前，界面不提供这两项设置。
+- 通知（`REQ-NTF-02`、`REQ-NTF-03`）：团队的"通知"页面列出渠道及其最近投递结果，
+  维护者可以新建、修改、停用、删除渠道，编辑订阅（全团队或指定作业 + 事件），
+  并发送测试消息；渠道的地址与密钥只在填写时可见。平台管理中的"通知设置"维护
+  地址白名单。
 - 平台管理（`REQ-UI-01`、`REQ-TEAM-02`）在 `/admin` 下，只对平台管理员显示：
   团队与成员、用户、网络区域与流向策略、Git 服务器与团队访问级别、Worker、
   全部运行的状态与全部操作审计。初始密码、重置的密码与 Worker Token
@@ -1529,6 +1604,8 @@ docs/        需求、设计、ADR
 | `retention.log_days` | `365` | 无 | 见第 14.3 节 |
 | `retention.audit_days` | `365` | 无 | 见第 14.3 节 |
 | `retention.log_max_mb` | `10` | 无 | 单次运行执行日志的上限（MiB，1–100），见第 14.3 节 |
+| `notifications.quiet_hours` | `24` | 无 | 故障通知的静默期（小时，1–168），见第 13.2 节 |
+| `notifications.batch_seconds` | `60` | 无 | 每个渠道的聚合窗口（秒，0–600），见第 13.4 节 |
 
 - `server` 与 `all-in-one` 读取顶层、`server.*` 与 `retention.*`；独立 Worker 读取 `worker.*`。
   同一个文件可以同时包含两部分，各入口忽略与自己无关的部分。
