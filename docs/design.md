@@ -227,7 +227,7 @@ erDiagram
 
 | 实体 | 关键字段 | 说明 |
 | --- | --- | --- |
-| `Credential` | `team_id`, `git_server_id`, `name`, `kind`, `username`, `secret_ciphertext`, `key_version`, `secret_version`, `status`, `last_checked_at`, `last_error` | `kind ∈ token / basic / ssh_key`；`status ∈ valid / invalid / unknown` |
+| `Credential` | `team_id`, `git_server_id`, `name`, `kind`, `username`, `secret_ciphertext`, `key_version`, `secret_version`, `api_enabled`, `status`, `last_checked_at`, `last_error`, `expires_at` | `kind ∈ token / basic / ssh_key`；`status ∈ valid / invalid / unknown` |
 | （续）到期与轮转 | `expires_at?`, `expiry_reminder_enabled`, `reminder_days`, `rotation_enabled`, `rotation_threshold_days`, `rotation_period_days`, `rotation_state`, `last_rotated_at`, `next_rotation_at?` | 见第 11 节 |
 | `SyncJob` | `team_id`, `name`, `version`, `mode`, `mirror_namespaces[]`, `enabled`, `poll_interval`, `reconcile_interval`, `timeout`, `source_fingerprint`, `next_probe_at`, `probe_lease_*`, `probe_credential_version`, `last_probe_*`, `next_reconcile_at`, `health`, `retry_attempt`, `current_revision_id` | `mode ∈ mirror / mapping`；`health ∈ healthy / failing` |
 | `JobRemote` | `job_id`, `role`, `name`, `git_server_id`, `repo_path`, `credential_id`, `enabled` | `role ∈ source / target` |
@@ -907,11 +907,32 @@ sequenceDiagram
 - 检测任务只保存在 Server 内存中，不写数据库、不写日志；完成或超时后丢弃。
   这依赖 Server 单实例（第 16.2 节）。
 - 该区域没有在线 Worker 时，接口直接返回"无可用 Worker"，不创建任务。
-- 后端保存接口不要求检测结果；保存前的检测是界面流程。
-- 平台拒绝描述的 Token（GitLab 返回 403，即 Token 没有 API 权限）不作为该平台的
-  Token 保存。只能取得这种 Token 时，以"用户名/密码"类型保存，按普通 Git 凭据
-  对待：检测、到期时间读取与轮转等平台功能都不适用，到期时间由用户填写。
 - 已保存凭据的"测试连接"复用同一机制，由 Server 解密后下发。
+
+**启用 API 集成**（`ADR-0020`）：
+
+- 凭据的 `api_enabled` 表示是否对它使用平台 API。只有 Token 类凭据、且服务器的
+  Provider 具备 `TOKEN_INSPECT` 时才能开启；团队可见的服务器信息带有
+  `api_capable` 供界面判断。
+- 开启的依据是一次检测：保存（新建，或修改时开启、或在开启状态下更换
+  Token）时带上检测任务 ID，Server 核对该任务属于本团队、已成功、调用了平台 API、
+  Token 有效且具有完整 API 权限（GitLab 为 `api`），并且检测的正是要保存的
+  Token：未保存的凭据按服务器、类型与 Token 的 SHA-256 摘要比对（摘要与任务
+  一同只存于内存）；已保存的凭据按凭据 ID 与 `secret_version` 比对。
+  不满足时返回 `422`，凭据不保存。检测结果只保留 60 秒，因此要在检测后尽快保存。
+- 开启时 `expires_at` 取自检测结果（无限期为空），请求中的 `expires_at` 被拒绝；
+  关闭不需要检测，`expires_at` 保留原值，之后由用户维护。
+- 服务器的平台类型改为不具备 API 能力时，其上凭据的开关一并关闭。
+- 修改凭据时依次锁定其服务器与凭据行（与管理员修改平台类型的顺序一致）再核对
+  检测，避免核对之后、提交之前 Token 或平台类型被并发修改。
+- 开启的凭据在测试连接时调用平台 API 并写回到期时间；检测发现缺少 API 权限时
+  只记录 `last_error`，不自动关闭开关。未开启的凭据测试连接只执行 `ls-remote`，
+  不改动 `expires_at`。
+- 检测请求可以用 `api` 指定是否调用平台 API：未保存的凭据默认不调用；已保存的
+  凭据默认按其 `api_enabled`，也可以在开启之前显式要求调用，此时只写回状态，
+  不写回到期时间。
+- 迁移：已有凭据一律为未开启。没有生产数据，不做自动判断；M2 中以"用户名/密码"
+  类型保存的 GitLab Token 可以改为 Token 类型重新创建。
 
 接口与语义：
 
@@ -923,7 +944,7 @@ sequenceDiagram
 
   另可带 `repo_path`，同时以 `ls-remote` 验证能否读取该仓库。
 - 检测内容：
-  - 服务器的 Provider 具备 `TOKEN_INSPECT` 且凭据为 Token 时，调用平台 API
+  - 要求调用平台 API（见上文）时，调用平台 API
     检测：有效性、到期时间、权限范围，以及是否具备轮转所需的 `api` 或
     `self_rotate`。GitLab 为 `GET /api/v4/personal_access_tokens/self`，
     个人、项目、群组访问令牌都用这个接口。
@@ -931,7 +952,7 @@ sequenceDiagram
     `AUTH_FAILED` 时不再执行；其他检测错误（例如只有 `read_repository`
     权限的 Token 调用 API 得到 403）不影响 `ls-remote`，两者都返回给调用者，
     错误码以 `ls-remote` 的为准。
-  - 两者都不适用（例如通用 Git 且未给出 `repo_path`）时返回 `422`。
+  - 两者都不适用（例如不调用平台 API 且未给出 `repo_path`）时返回 `422`。
 - 结果分类与运行一致（第 8.8 节）：API 返回 401 或 Token 未激活为
   `AUTH_FAILED`；返回 403 为 `ACCESS_DENIED`；网络、TLS 与超时各有错误码；
   其余（例如 404、响应不是预期的 JSON，可能不是 GitLab 或版本过旧）
@@ -949,16 +970,16 @@ sequenceDiagram
   第 8.8 节），结果只返回给调用者，不写入凭据。否则写入：
   `last_checked_at` 总是更新；`AUTH_FAILED` 或 Token 未激活时状态为
   `invalid`；全部成功，或 `ls-remote` 成功（证明 Git 访问可用）时状态为
-  `valid`，`last_error` 记录其余的检测错误（没有则清空），检测到 Token 信息时
-  以其到期时间覆盖 `expires_at`（无限期为空）；其他错误只记录 `last_error`，
-  不改变状态。
+  `valid`，`last_error` 记录其余的检测错误（没有则清空），凭据已开启 API 集成
+  且检测到 Token 信息时以其到期时间覆盖 `expires_at`（无限期为空）；其他错误
+  只记录 `last_error`，不改变状态。
 - 尚未在真实 GitLab 上验证：响应格式依据 GitLab 文档，测试使用模拟接口。
 
 ### 11.2 到期提醒
 
 （`REQ-SRV-06`）
 
-- 检测得到的到期时间写入 `expires_at`；未检测的凭据由用户填写（可选）。
+- 启用 API 集成的凭据由检测得到 `expires_at`；其他凭据由用户填写（可选）。
 - `reminder_days` 默认：未开启轮转时 15，开启轮转时 7。
 - 后台循环每天检查一次：`expires_at - now < reminder_days` 时产生
   "凭据即将到期"事件（按第 13 节去重，故障特征为到期日期）。
@@ -1330,10 +1351,12 @@ Server 的网络相关配置（配置方式见第 17 节）：
 - 编辑作业：保存时带上打开编辑时的 `If-Match` 版本；返回 `VERSION_CONFLICT`
   时提示内容已被他人修改，由用户重新加载后再改，界面不自动合并。
 - 凭据：
-  - 新建与修改密钥时，GitLab 服务器上的 Token 在界面上先检测
-    （`/credential-inspections`），检测通过才能保存。
-  - 保存时把检测得到的到期日期写入 `expires_at`；其他凭据由用户选填到期日期。
-  - 已保存的凭据可以随时检测，结果按第 11.1 节写回凭据。
+  - 服务器具备 API 能力且类型为 Token 时显示"启用 API 集成"开关，默认关闭
+    （`ADR-0020`）。开启后提示需要 `api` 权限，并先检测
+    （`/credential-inspections`），检测通过且具有 `api` 才能保存；关闭时不检测，
+    提示 Git 传输所需的权限（`read_repository` 或 `write_repository`），
+    由用户选填到期日期。
+  - 已保存的凭据可以随时测试连接，结果按第 11.1 节写回凭据。
   - 到期提醒（M3）与自动轮转（`REQ-SRV-07`，P1）实现前，界面不提供这两项设置。
 - 平台管理（`REQ-UI-01`、`REQ-TEAM-02`）在 `/admin` 下，只对平台管理员显示：
   团队与成员、用户、网络区域与流向策略、Git 服务器与团队访问级别、Worker、
