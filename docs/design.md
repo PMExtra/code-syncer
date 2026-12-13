@@ -227,7 +227,7 @@ erDiagram
 
 | 实体 | 关键字段 | 说明 |
 | --- | --- | --- |
-| `Credential` | `team_id`, `git_server_id`, `name`, `kind`, `username`, `secret_ciphertext`, `key_version`, `secret_version`, `api_enabled`, `status`, `last_checked_at`, `last_error`, `expires_at` | `kind ∈ token / basic / ssh_key`；`status ∈ valid / invalid / unknown` |
+| `Credential` | `team_id`, `git_server_id`, `name`, `kind`, `username`, `secret_ciphertext`, `key_version`, `secret_version`, `ssh_public_key?`, `api_enabled`, `status`, `last_checked_at`, `last_error`, `expires_at` | `kind ∈ token / basic / ssh_key`；`status ∈ valid / invalid / unknown`；`ssh_public_key` 只用于 `ssh_key`（第 8.9 节） |
 | （续）到期与轮转 | `expires_at?`, `expiry_reminder_enabled`, `reminder_days`, `rotation_enabled`, `rotation_threshold_days`, `rotation_period_days`, `rotation_state`, `last_rotated_at`, `next_rotation_at?` | 见第 11 节 |
 | `SyncJob` | `team_id`, `name`, `version`, `mode`, `mirror_namespaces[]`, `enabled`, `poll_interval`, `reconcile_interval`, `timeout`, `source_fingerprint`, `next_probe_at`, `probe_lease_*`, `probe_credential_version`, `last_probe_*`, `next_reconcile_at`, `health`, `retry_attempt`, `current_revision_id` | `mode ∈ mirror / mapping`；`health ∈ healthy / failing` |
 | `JobRemote` | `job_id`, `role`, `name`, `git_server_id`, `repo_path`, `credential_id`, `enabled` | `role ∈ source / target` |
@@ -251,6 +251,14 @@ erDiagram
 - 远程仓库的 `credential.team_id` MUST 等于作业的 `team_id`，
   `credential.git_server_id` MUST 等于远程仓库的 `git_server_id`。
 - 远程仓库与凭据所用 Git 服务器的有效访问级别 MUST 满足第 5.3 节的要求。
+- 凭据的传输由类型决定（第 8.9 节，`ADR-0022`）：`ssh_key` 要求服务器登记了
+  SSH 地址，其他类型要求 HTTP(S) 地址；仍有未删除的凭据使用时，服务器不能
+  去掉对应的地址（`422`）。
+- 仓库路径由 `/` 分隔的非空段组成，不含 `.`、`..` 段，不含空白、控制字符与
+  `%`、`?`、`#`、`\`：Git 会对 `ssh://` 地址做百分号解码，HTTP 服务器也可能
+  解码，这些字符会让同一路径有多种写法或越出服务器地址的路径前缀。因此名称含
+  空格、需百分号编码的仓库不能配置。以 `~` 开头的路径（如 Bitbucket 个人仓库）
+  允许：仅在 SSH 路径前缀为空时由服务器解释，不会越出前缀。
 - 同一作业中 `(git_server_id, repo_path)` MUST 唯一，从而保证源不会是目标
   （`REQ-JOB-02`）。
 - 每个作业最多一个 `queued` 状态的普通运行、一个 `running` 状态的运行，
@@ -570,7 +578,7 @@ sequenceDiagram
 - HTTPS 认证通过 `GIT_ASKPASS` 提供，token 不出现在 URL、命令行参数或日志中。
 - SSH 认证使用临时私钥文件（权限 `0600`），配合
   `StrictHostKeyChecking=yes` 与 Git 服务器配置的 `known_hosts`；
-  运行结束后删除私钥文件。
+  运行结束后删除私钥文件（第 8.9 节）。
 - HTTPS 使用 Git 服务器配置的 CA 证书，始终开启证书校验。
 - 设置低速检测（`http.lowSpeedLimit` / `http.lowSpeedTime`）、
   SSH `ConnectTimeout` 与 `ServerAliveInterval`，并由 Worker 强制执行运行总超时。
@@ -621,6 +629,51 @@ Server 记下下发的每个凭据的版本（`Run.credential_versions`、
 仍等于下发时的版本才标记 `invalid`。否则用户在运行期间刚换上的新密钥，会被
 用旧密钥执行的运行覆盖为失效。版本记录在 Server 上而不由 Worker 回传，
 旧版 Worker 也不需要改动。
+
+### 8.9 SSH 传输
+
+（`REQ-SRV-01`、`REQ-SRV-03`、`ADR-0022`）
+
+- **选择传输**：`ssh_key` 凭据经 SSH 访问，仓库地址为服务器的 SSH 地址加 `/`
+  加仓库路径；其他凭据经 HTTP(S)。运行、轮询探测与测试连接都按此构造地址。
+- **SSH 地址**：`ssh://[用户@]主机[:端口][/路径前缀]`，不含查询、片段、空白与
+  `%`；保存时去掉末尾的 `/`，空字符串视为没有 SSH 地址。scp 风格地址返回 `422`
+  并提示改写。登录用户名依次取凭据的用户名、地址中的用户名、`git`，只能含字母、
+  数字与 `._-@+`，以字母、数字、`.` 或 `_` 开头（`422`），Worker 用 `ssh -l`
+  作为单独参数指定。
+- **主机密钥**：登记或修改 SSH 地址时必须同时具备 `ssh_known_hosts`（`422`）。
+  每个非空、非注释行是以下之一：
+  - `类型 base64 [注释]`：该服务器主机与端口的密钥，Worker 写出时补上
+    `主机` 或 `[主机]:端口`；
+  - 完整的 `known_hosts` 行：`主机列表 类型 base64 [注释]`，主机列表可以是
+    散列形式，但必须匹配该服务器的 `主机` 或 `[主机]:端口`（例如端口不是 22 时，
+    `ssh-keyscan 主机` 的输出不匹配），否则 ssh 不会使用它。
+
+  不接受 `@cert-authority` 与 `@revoked` 标记行。保存时校验类型与 base64 能解析为
+  该类型的公钥，返回每个密钥的 SHA-256 指纹（管理接口的 `ssh_host_keys`）。
+  去掉 SSH 地址时一并清空主机密钥；没有 SSH 地址时不能单独设置主机密钥（`422`）。
+- **私钥**：保存 `ssh_key` 凭据时先把换行统一为 `\n`（ssh 不接受 CRLF），再解析私钥：OpenSSH 或 PEM 格式的 Ed25519、
+  ECDSA、RSA（至少 2048 位）。带口令的私钥返回 `422`（`SSH_KEY_ENCRYPTED`），
+  其他无法解析的返回 `422`（`SSH_KEY_INVALID`）。Server 算出 OpenSSH 格式的公钥
+  存入 `ssh_public_key`，凭据接口返回公钥与指纹；私钥与其他凭据一样加密保存、
+  不再返回。
+- **Worker 执行**：每次运行在临时目录写出私钥（`0600`，内容规范为以换行结尾）
+  与 `known_hosts`，设置
+  `GIT_SSH_COMMAND="ssh -F /dev/null -i 私钥 -l 用户 -o IdentitiesOnly=yes
+  -o IdentityAgent=none -o BatchMode=yes -o PasswordAuthentication=no
+  -o KbdInteractiveAuthentication=no -o StrictHostKeyChecking=yes
+  -o UserKnownHostsFile=文件 -o GlobalKnownHostsFile=/dev/null
+  -o ConnectTimeout=30 -o ServerAliveInterval=15 -o ServerAliveCountMax=4"`，
+  路径按 shell 规则转义。ssh 会展开 `-i` 与 `UserKnownHostsFile` 中的 `%` 与 `$`，
+  并对后者做空白切分与引号、反斜杠处理，因此临时目录路径含空白、`%`、`$`、
+  引号或 `\` 时运行以
+  `INTERNAL_ERROR` 失败并说明原因。私钥文本加入日志脱敏列表。运行结束删除
+  临时目录。
+- **错误分类**（第 8.8 节）：`Host key verification failed` 与主机密钥变更警告为
+  `HOST_KEY_MISMATCH`；`Permission denied (publickey` 为 `AUTH_FAILED`；
+  无法解析主机名、连接被拒、网络不可达为 `NETWORK_ERROR`；连接超时为 `TIMEOUT`。
+- **平台 API**：`ssh_key` 凭据不能开启 API 集成（`422`），测试连接只执行
+  `ls-remote`（第 11.1 节），因此测试时必须给出 `repo_path`。
 
 ## 9. 调度与队列
 
@@ -1484,6 +1537,8 @@ Server 的网络相关配置（配置方式见第 17 节）：
     阈值；其他凭据显示"到期提醒"开关，开启后填写到期日期与提醒阈值。凭据列表
     标出已开启提醒的凭据。
   - 已保存的凭据可以随时测试连接，结果按第 11.1 节写回凭据。
+  - SSH 私钥凭据（第 8.9 节）：粘贴私钥，保存后显示公钥与指纹，可以复制；
+    服务器未登记 SSH 地址时不能选择该类型。
   - 自动轮转（`REQ-SRV-07`，P1）实现前，界面不提供轮转设置。
 - 通知（`REQ-NTF-02`、`REQ-NTF-03`）：团队的"通知"页面列出渠道及其最近投递结果，
   维护者可以新建、修改、停用、删除渠道，编辑订阅（全团队或指定作业 + 事件），
@@ -1494,6 +1549,8 @@ Server 的网络相关配置（配置方式见第 17 节）：
   团队与成员、用户、网络区域与流向策略、Git 服务器与团队访问级别、Worker、
   全部运行的状态与全部操作审计。初始密码、重置的密码与 Worker Token
   只在生成时显示一次。平台管理员不是某个团队的成员时，看不到该团队的作业与凭据。
+  Git 服务器表单可以填写 SSH 地址与主机密钥，保存后显示各主机密钥的指纹
+  （第 8.9 节）。
 - Worker 的在线状态按第 11.1 节的定义显示：最近 60 秒内访问过 Server。
   是否在线由 Server 按自己的时钟判定后随 Worker 列表返回，不依赖浏览器的时钟。
 
