@@ -12,17 +12,11 @@ import {
   inspectionUndescribed,
   useInspection,
 } from "@/composables/inspection";
-import {
-  expiryFromDate,
-  MIN_SECRET_BYTES,
-  needsInspection,
-  secretTooShort,
-  suggestedScopes,
-} from "@/credentials";
+import { API_SCOPE, apiCapable, expiryFromDate, MIN_SECRET_BYTES, secretTooShort, suggestedScopes } from "@/credentials";
 import { utcDate } from "@/format";
 import { errorText } from "@/i18n";
 
-// Create a credential, or change one (interaction UX-CRED-01 … 06, design §15.1).
+// Create a credential, or change one (design §15.1, ADR-0020).
 const props = defineProps<{ team: string; servers: TeamGitServer[]; credential: Credential | null }>();
 const emit = defineEmits<{ saved: [Credential]; close: [] }>();
 const { t } = useI18n();
@@ -34,7 +28,9 @@ const form = reactive({
   kind: (props.credential?.kind ?? "token") as CredentialKind,
   username: props.credential?.username ?? "",
   secret: "",
-  // A date the user gives for credentials that are not inspected (REQ-SRV-06).
+  // API integration: off unless chosen (ADR-0020).
+  api: props.credential?.api_enabled ?? false,
+  // A date the user gives for credentials without API integration (REQ-SRV-06).
   expires: props.credential?.expires_at ? props.credential.expires_at.slice(0, 10) : "",
 });
 const touched = ref(false);
@@ -46,19 +42,23 @@ const inspection = useInspection(props.team);
 const inspectedFor = ref("");
 
 const server = computed(() => props.servers.find((s) => s.id === form.git_server_id));
-const inspect = computed(() => needsInspection(server.value, form.kind));
+const canApi = computed(() => apiCapable(server.value, form.kind));
+// Where the switch cannot show (e.g. the server is no longer listed), the saved state holds.
+const useApi = computed(() => (canApi.value ? form.api : (props.credential?.api_enabled ?? false)));
 const changingSecret = computed(() => !editing || form.secret !== "");
+// Turning API integration on, or a new token while on, needs an inspection (design §11.1).
+const inspect = computed(() => canApi.value && useApi.value && (changingSecret.value || !props.credential?.api_enabled));
 const tooShort = computed(() => changingSecret.value && secretTooShort(form.secret));
 // The token inspection reads only the token, so the username is not part of it.
 const subject = computed(() => JSON.stringify([form.git_server_id, form.kind, form.secret]));
 const result = computed(() => (inspectedFor.value === subject.value ? inspection.result.value : null));
 const inspectError = computed(() => (inspectedFor.value === subject.value ? inspection.error.value : ""));
 const passed = computed(() => inspectionPassed(result.value));
-// GitLab would not describe the token (no API scope): not saved as a GitLab token; the
-// message says how to keep it as a plain git credential instead (design §11.1).
+const lacksScope = computed(() => passed.value && !(result.value?.token?.scopes ?? []).includes(API_SCOPE));
+// The platform would not describe the token: it has no API scope (design §11.1).
 const undescribed = computed(() => inspectionUndescribed(result.value));
 const problem = computed(() => inspectionProblem(result.value));
-const scopes = computed(() => suggestedScopes(server.value?.access));
+const scopes = computed(() => suggestedScopes(server.value?.access, useApi.value));
 
 const canSave = computed(
   () =>
@@ -66,45 +66,59 @@ const canSave = computed(
     form.git_server_id !== "" &&
     (form.kind !== "basic" || form.username.trim() !== "") &&
     !tooShort.value &&
-    (!inspect.value || !changingSecret.value || passed.value),
+    (!inspect.value || (passed.value && !lacksScope.value)),
 );
 
 async function runInspection(): Promise<void> {
   touched.value = true;
-  if (!inspect.value || tooShort.value || !changingSecret.value) return;
-  const target = subject.value;
-  inspectedFor.value = target;
-  await inspection.start({
-    git_server_id: form.git_server_id,
-    kind: form.kind,
-    username: form.username,
-    secret: form.secret,
-  });
+  if (!inspect.value || tooShort.value) return;
+  inspectedFor.value = subject.value;
+  if (changingSecret.value) {
+    await inspection.start({
+      git_server_id: form.git_server_id,
+      kind: form.kind,
+      username: form.username,
+      secret: form.secret,
+      api: true,
+    });
+  } else if (props.credential) {
+    // Turning it on for the saved token: inspect that one.
+    await inspection.start({ credential_id: props.credential.id, api: true });
+  }
 }
 
 /** On leaving the field, unless that secret was already inspected (UX-CRED-02). */
 function onBlur(): void {
   touched.value = true;
-  if (inspectedFor.value !== subject.value) void runInspection();
+  if (inspect.value && changingSecret.value && inspectedFor.value !== subject.value) void runInspection();
 }
 
 // A new server or kind needs a new inspection; the old result no longer applies.
-watch(() => [form.git_server_id, form.kind], () => inspection.reset());
+watch(
+  () => [form.git_server_id, form.kind],
+  () => {
+    inspection.reset();
+    if (!canApi.value) form.api = false;
+  },
+);
 
 async function save(): Promise<void> {
   touched.value = true;
   if (!canSave.value) return;
   saving.value = true;
   error.value = "";
-  const token = result.value?.token ?? null;
-  const expires =
-    inspect.value && changingSecret.value ? expiryFromDate(token?.expires_at ?? null) : expiryFromDate(form.expires || null);
+  // With API integration the expiry comes from the platform (design §11.1).
+  const expires = useApi.value ? undefined : expiryFromDate(form.expires || null);
+  const proof = inspect.value ? result.value?.id : undefined;
   try {
     let saved: Credential;
     if (props.credential) {
       const body: CredentialUpdate = { name: form.name.trim(), username: form.username };
       if (form.secret) body.secret = form.secret;
-      if (!inspect.value || form.secret) body.expires_at = expires;
+      // Sent only as the user's choice, from a switch they could see.
+      if (canApi.value && form.api !== props.credential.api_enabled) body.api_enabled = form.api;
+      if (proof) body.inspection_id = proof;
+      if (expires !== undefined) body.expires_at = expires;
       saved = await api.updateCredential(props.team, props.credential.id, body);
     } else {
       saved = await api.createCredential(props.team, {
@@ -113,7 +127,9 @@ async function save(): Promise<void> {
         kind: form.kind,
         username: form.username,
         secret: form.secret,
-        expires_at: expires,
+        expires_at: expires ?? null,
+        api_enabled: useApi.value,
+        ...(proof ? { inspection_id: proof } : {}),
       });
     }
     ElMessage.success(t("credentials.saved"));
@@ -145,6 +161,10 @@ async function save(): Promise<void> {
           <el-radio value="basic">{{ t("enums.credentialKind.basic") }}</el-radio>
         </el-radio-group>
       </el-form-item>
+      <el-form-item v-if="canApi" :label="t('credentials.api')">
+        <el-switch v-model="form.api" />
+        <div class="help">{{ t("credentials.apiHint") }}</div>
+      </el-form-item>
       <el-form-item :label="t('credentials.name')" required>
         <el-input v-model="form.name" maxlength="100" class="wide" />
       </el-form-item>
@@ -162,10 +182,10 @@ async function save(): Promise<void> {
           @blur="onBlur"
         />
         <div v-if="touched && tooShort" class="bad">{{ t("credentials.tooShort", { n: MIN_SECRET_BYTES }) }}</div>
-        <div v-if="inspect && scopes.length" class="help">{{ t("credentials.scopeHint", { scopes: scopes.join("、") }) }}</div>
+        <div v-if="scopes.length" class="help">{{ t("credentials.scopeHint", { scopes: scopes.join("、") }) }}</div>
       </el-form-item>
 
-      <el-form-item v-if="inspect && changingSecret" :label="t('credentials.inspection')">
+      <el-form-item v-if="inspect" :label="t('credentials.inspection')">
         <div class="inspection">
           <el-button size="small" :loading="inspection.running.value" :disabled="tooShort || !form.git_server_id" @click="runInspection">
             {{ result || inspectError ? t("credentials.reinspect") : t("credentials.inspect") }}
@@ -174,6 +194,7 @@ async function save(): Promise<void> {
           <span v-else-if="inspectError" class="bad">{{ inspectError }}</span>
           <span v-else-if="undescribed" class="bad">{{ t("credentials.undescribed") }}</span>
           <span v-else-if="problem" class="bad">{{ problem }}</span>
+          <span v-else-if="lacksScope" class="bad">{{ t("credentials.needsApiScope") }}</span>
           <template v-else-if="passed && result?.token">
             <span class="ok">{{ t("credentials.inspectOk", { name: result.token.name }) }}</span>
             <div class="token">
@@ -192,11 +213,11 @@ async function save(): Promise<void> {
         </div>
       </el-form-item>
 
-      <el-form-item v-if="!inspect" :label="t('credentials.expires')">
+      <el-form-item v-if="!useApi" :label="t('credentials.expires')">
         <el-date-picker v-model="form.expires" type="date" value-format="YYYY-MM-DD" clearable />
         <div class="help">{{ t("credentials.expiresHint") }}</div>
       </el-form-item>
-      <el-form-item v-else-if="editing && !changingSecret && credential?.expires_at" :label="t('credentials.expires')">
+      <el-form-item v-else-if="!inspect && credential?.expires_at" :label="t('credentials.expires')">
         {{ utcDate(credential.expires_at) }}
       </el-form-item>
 

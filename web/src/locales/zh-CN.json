@@ -450,6 +450,8 @@
     "keepSecret": "留空则不修改",
     "tooShort": "至少 {n} 个字节",
     "scopeHint": "建议授予权限：{scopes}",
+    "api": "启用 API 集成",
+    "apiHint": "开启后通过平台 API 检测 Token 并读取到期时间，依赖平台 API 的功能也只对开启的凭据可用。需要 Token 具有 api 权限；只用于同步时可以不开启。",
     "inspection": "检测",
     "inspect": "检测",
     "reinspect": "重新检测",
@@ -458,8 +460,8 @@
     "expires": "到期时间",
     "noExpiry": "无期限",
     "scopes": "权限",
-    "mustInspect": "GitLab Token 需要检测通过才能保存",
-    "undescribed": "GitLab 拒绝提供此 Token 的信息：Token 没有 API 权限，不能作为 GitLab Token 保存。请换用带有上述权限的 Token；如果只能取得没有 API 权限的 Token，请改选“用户名/密码”类型保存（Token 填在密码处），它将作为普通 Git 凭据使用，不检测、不轮转。",
+    "mustInspect": "启用 API 集成需要先检测，检测通过才能保存",
+    "undescribed": "平台拒绝提供此 Token 的信息：Token 没有 api 权限。请换用具有 api 权限的 Token，或关闭 API 集成后直接保存。",
     "expiresHint": "如果凭据有期限，可填写到期日期",
     "saved": "凭据已保存",
     "deleted": "凭据已删除",
@@ -471,9 +473,10 @@
     "testTitle": "检测凭据“{name}”",
     "testRepo": "仓库路径",
     "testRepoRequired": "填写一个仓库用于测试连接",
-    "testRepoOptional": "可选：同时测试对这个仓库的连接",
     "testOk": "凭据可用",
-    "testStart": "开始检测"
+    "testStart": "开始检测",
+    "needsApiScope": "Token 没有 api 权限，不能启用 API 集成。请换用具有 api 权限的 Token，或关闭 API 集成后直接保存。",
+    "testRepoApi": "可选：同时测试对这个仓库的连接。已启用 API 集成，将通过平台 API 检测 Token"
   },
   "members": {
     "title": "成员",

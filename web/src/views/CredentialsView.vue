@@ -8,7 +8,6 @@ import { api } from "@/api/endpoints";
 import type { Credential, TeamGitServer } from "@/api/types";
 import CredentialDialog from "@/components/CredentialDialog.vue";
 import { inspectionPassed, inspectionProblem, useInspection } from "@/composables/inspection";
-import { needsInspection } from "@/credentials";
 import { dateTime, utcDate } from "@/format";
 import { errorText } from "@/i18n";
 import { useSession } from "@/stores/session";
@@ -31,8 +30,8 @@ const repoPath = ref("");
 const test = useInspection(team);
 
 const serverNames = computed(() => Object.fromEntries(servers.value.map((s) => [s.id, s.name])));
-const serverOf = (c: Credential) => servers.value.find((s) => s.id === c.git_server_id);
-const testNeedsRepo = computed(() => testing.value !== null && !needsInspection(serverOf(testing.value), testing.value.kind));
+// Without API integration only a repository listing can test it (ADR-0020).
+const testNeedsRepo = computed(() => testing.value !== null && !testing.value.api_enabled);
 
 async function load(): Promise<void> {
   loading.value = true;
@@ -150,7 +149,7 @@ onMounted(load);
       <el-form label-position="top" @submit.prevent="runTest">
         <el-form-item :label="t('credentials.testRepo')" :required="testNeedsRepo">
           <el-input v-model="repoPath" :placeholder="t('jobEdit.repoPlaceholder')" />
-          <div class="help">{{ testNeedsRepo ? t("credentials.testRepoRequired") : t("credentials.testRepoOptional") }}</div>
+          <div class="help">{{ testNeedsRepo ? t("credentials.testRepoRequired") : t("credentials.testRepoApi") }}</div>
         </el-form-item>
       </el-form>
       <div v-if="test.running.value" class="help">{{ t("credentials.inspecting") }}</div>

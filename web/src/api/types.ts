@@ -144,6 +144,7 @@ export interface TeamGitServer {
   ssh_url: string | null;
   zone_id: string;
   access: Access;
+  api_capable: boolean; // credentials here can have API integration (ADR-0020)
 }
 
 export type CredentialKind = "token" | "basic" | "ssh_key";
@@ -154,6 +155,7 @@ export interface Credential {
   git_server_id: string;
   kind: CredentialKind;
   username: string;
+  api_enabled: boolean;
   status: "unknown" | "valid" | "invalid";
   last_checked_at: string | null;
   last_error: string | null;
@@ -169,9 +171,14 @@ export interface CredentialInput {
   username: string;
   secret: string;
   expires_at: string | null;
+  // Turning API integration on needs an inspection of the token (ADR-0020).
+  api_enabled?: boolean;
+  inspection_id?: string;
 }
 
-export type CredentialUpdate = Partial<Omit<CredentialInput, "git_server_id" | "kind">>;
+export type CredentialUpdate = Partial<Omit<CredentialInput, "git_server_id" | "kind" | "expires_at">> & {
+  expires_at?: string | null;
+};
 
 export interface InspectionInput {
   credential_id?: string;
@@ -180,6 +187,7 @@ export interface InspectionInput {
   username?: string;
   secret?: string;
   repo_path?: string;
+  api?: boolean; // call the platform API (design §11.1)
 }
 
 export interface TokenInfo {

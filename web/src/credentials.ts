@@ -12,17 +12,21 @@ export function secretTooShort(secret: string): boolean {
   return secretBytes(secret) < MIN_SECRET_BYTES;
 }
 
-/** GitLab tokens are inspected, and must pass before they are saved (UX-CRED-04). */
-export function needsInspection(server: TeamGitServer | undefined, kind: CredentialKind): boolean {
-  return server?.provider === "gitlab" && kind === "token";
+/** Whether API integration can be turned on: tokens on platforms with an API (ADR-0020). */
+export function apiCapable(server: TeamGitServer | undefined, kind: CredentialKind): boolean {
+  return server?.api_capable === true && kind === "token";
 }
 
-/** The scopes to suggest for the team's access to the server (UX-CRED-06). */
-export function suggestedScopes(access: Access | undefined): string[] {
-  if (access === "write") return ["write_repository", "self_rotate"];
-  if (access === "read") return ["read_repository", "self_rotate"];
+/** The scopes to suggest: the full API with integration, else what git needs (UX-CRED-06). */
+export function suggestedScopes(access: Access | undefined, api: boolean): string[] {
+  if (api) return ["api"];
+  if (access === "write") return ["write_repository"];
+  if (access === "read") return ["read_repository"];
   return [];
 }
+
+/** The scope that turns API integration on (design §11.1). */
+export const API_SCOPE = "api";
 
 /** Servers a credential can be bound to: read access or more (REQ-SRV-03). */
 export function serverUsable(server: TeamGitServer): boolean {
