@@ -2,7 +2,7 @@
 
 - 日期：2026-12-14
 - 读者：在 Windows 环境中接手适配工作的新会话。
-- 状态：w0 与 w2a 已合入 `main`；w1 进行中。Windows 适配验收后删除本文件。
+- 状态：w0 与 w2a 已合入 `main`；w1、w2 在分支上完成，等待 w3。Windows 适配验收后删除本文件。
 
 上一个会话在 macOS 上的容器里工作，它的会话记忆不会带到新环境，因此本文件
 同时记录了用户确认过的决定与工作流程。动手之前先读完本文件与 `AGENTS.md`。
@@ -227,10 +227,25 @@ Windows 上的测试基线（每个切片都与之对比）：
 | --- | --- | --- |
 | w0 | 110 通过、17 失败、256 错误 | 305 通过、73 失败、5 跳过 |
 | w2a 之后 | 312 通过、67 失败、5 跳过 | 312 通过、67 失败、5 跳过 |
+| w2 之后 | 385 通过、5 失败、5 跳过 | 385 通过、5 失败、5 跳过 |
 
 w0 的 SQLite 一行合计 383：SSH 测试在数据库夹具（alembic 的 `%` 问题）就已
 报错，没有走到跳过。
-w2a 新增一个回归测试，合计 384。
+w2a 新增一个回归测试，合计 384；w2 之后合计 395（Linux 上 393 通过，2 个只在
+Windows 上运行的测试跳过）。w2 之后的 5 个失败都属于 w3：取消时 Git 的子进程
+（`test_cancel_stops_git_helpers`、`test_stopping_the_worker_ends_probes…`）、
+SIGTERM（`test_shutdown` 两个）与测试中的 `kill -TERM $PPID` 别名。
+
+w2 留下、需要另行实测的：
+
+- Git for Windows 的下限 2.45 只在 2.56 上验证过；用 2.45 的便携版跑集成测试
+  需要下载并解压它（等用户同意）。
+- dubious ownership：需要缓存目录属主与运行账户不同，在 w6 的沙盒中用服务
+  账户实测。
+- Windows 上的 SSH 只验证了命令行与私钥（两个 ssh-keygen 都能加载），没有端到端
+  连接过 sshd（w5）。
+- `WorkerAgent._run_forever` 中提交任务时按下 Ctrl+C，`_active` 可能被减两次
+  （原有问题，评审发现），w3 一并处理。
 
 w0 用仓库外的临时补丁（向 Git 透传 `SYSTEMROOT`、加
 `-c http.sslBackend=openssl`，以及上面两项测试侧的修正）诊断过：补丁之后只剩
