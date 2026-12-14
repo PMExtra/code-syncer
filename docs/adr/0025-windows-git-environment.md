@@ -21,6 +21,11 @@ askpass 是 `#!/bin/sh` 脚本，SSH 命令行使用 `/dev/null` 并按 POSIX �
 - `0600` 创建的私钥，Git 自带的 ssh 可以使用；Windows 自带的 OpenSSH 按访问
   控制列表判断，报 "Bad permissions"。
 - 系统临时目录含 `\`，常含空格，ssh 的路径展开与切分规则使 SSH 运行一律失败。
+- 缓存仓库的 ref 按文件保存（files 后端），而 NTFS 默认不区分大小写：本地写入
+  `refs/heads/Main` 会不报错地覆盖 `refs/heads/main`；拉取同时含这两个 ref 的
+  源仓库时 Git 崩溃。ref 名含 Windows 保留名（`con`、`aux`）或 NTFS 不允许的
+  字符（`"`、`|`、`<`）时整次拉取失败，一个 ref 都拿不到。这些在 Linux 上都是
+  合法的 ref 名。
 
 ## 决策
 
@@ -52,8 +57,20 @@ askpass 是 `#!/bin/sh` 脚本，SSH 命令行使用 `/dev/null` 并按 POSIX �
 - **错误分类**：schannel 的报错（`SEC_E_*`、`CRYPT_E_*` 及其说明文字）按
   实际出现的报错补入 `TLS_ERROR` 等模式（`ADR-0018`）。报错可能是系统语言的
   文字，只按错误码匹配。
-- **最低版本**：Git for Windows ≥ 2.32（与 Linux 的 git 要求相同；
-  `best-effort` 自 2.27 起可用），并须包含 git-lfs（安装时的默认组件）。
+- **缓存仓库使用 reftable**：Windows 上以 `--ref-format=reftable` 创建缓存
+  仓库，ref 不再一个一个存为文件，大小写、保留名与非法字符都不经过文件系统
+  （实测三类情况都能正确拉取）。打开缓存时的检查在 Windows 上同时读出格式，
+  格式不是 `reftable` 时删除重建（缓存本来可以随时重建）；删除失败时间隔 1 秒
+  再试，共尝试 5 次，仍失败则该次运行以 `INTERNAL_ERROR` 失败。检查在取消、
+  停止或超时期间被结束或以非零退出时，按中断与 `TIMEOUT` 处理并保留缓存；其他非零退出暂按缓存
+  损坏处理，其中 dubious ownership 与"不是仓库"如何区分在 w2 确定（待验证）。
+  Linux 不变，仍用 files 后端。
+- **最低版本**：Git for Windows ≥ 2.45（reftable 自 2.45 起可用；`best-effort`
+  自 2.27 起可用），并须包含 git-lfs（安装时的默认组件）。Worker 启动时的版本
+  检查在 Windows 上同样要求 ≥ 2.45，并确认 `usr\bin\ssh.exe` 与运行 askpass
+  所需的 `sh` 存在（`sh` 的位置待验证；MinGit 等精简发行版没有它们）。下限以
+  实测为准：w2 用 2.45 的便携版（含其自带的 git-lfs）运行集成测试，不通过则
+  提高下限。Linux 的 git 仍为 ≥ 2.32。
 
 ## 放弃的方案
 
@@ -71,6 +88,13 @@ askpass 是 `#!/bin/sh` 脚本，SSH 命令行使用 `/dev/null` 并按 POSIX �
 - **`schannelCheckRevoke=false`**：完全不检查吊销；`best-effort` 在吊销服务器
   可达时仍会检查。
 - **凭据助手代替 askpass**：需要额外的程序或配置，askpass 已实测可用。
+- **开启目录的大小写敏感**（NTFS 的按目录属性）：只解决大小写冲突，不解决
+  保留名与非法字符；可能依赖 WSL 相关的系统组件，只对之后新建的子目录生效，
+  且需要 Worker 自动修改文件系统属性。
+- **Linux 也统一为 reftable**：原生 Linux 文件系统没有这些问题（Worker 不检测
+  挂载的 NTFS、CIFS 等非原生文件系统，与之前相同），而 git ≥ 2.45
+  超出了多数受支持发行版自带的版本（RHEL / Rocky 8 与 9 早期版本、Debian 12、
+  Ubuntu 22.04 与 24.04），与 `ADR-0024`"git 由主机的软件源提供"的前提冲突。
 - **Windows 自带的 OpenSSH**：要求私钥的访问控制列表精确无误，Worker 运行账户
   不同（交互账户、服务虚拟账户）时容易出错；Git 自带的 ssh 随 Git 安装，版本与
   Git 一起更新。
@@ -86,3 +110,9 @@ askpass 是 `#!/bin/sh` 脚本，SSH 命令行使用 `/dev/null` 并按 POSIX �
 - 没有接入 Windows Update 的主机不会按需下载根证书，个别公共 CA 可能不被
   信任；为该服务器配置 CA 可以解决。
 - 数据目录或缓存目录的路径含空白等字符时，SSH 运行失败；HTTPS 不受影响。
+- 缓存目录的属主与 Worker 的运行账户不同时，Git 可能报 "dubious ownership"
+  而使缓存检查失败；系统与全局配置已被隔离，能否经 `-c safe.directory` 处理
+  由 w2 实测。在此之前它按缓存损坏处理：缓存被删除后完整重新获取，或因无权
+  删除而每次运行都以 `INTERNAL_ERROR` 失败。
+- Windows 与 Linux 的缓存仓库格式不同；git-lfs 在 reftable 仓库中的行为由
+  w2 的 LFS 测试验证。

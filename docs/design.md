@@ -595,9 +595,19 @@ sequenceDiagram
 
 ### 8.6 本地缓存
 
-- 每个 Worker 在 `<cache_root>/<job_id>.git` 维护 bare 缓存仓库。
+- 每个 Worker 在 `<cache_root>/<job_id>.git` 维护 bare 缓存仓库。Windows 上
+  缓存仓库使用 reftable 格式（第 8.10 节），Linux 上使用默认的 files 格式。
+- files 格式要求缓存目录在原生的 Linux 文件系统上：挂载的 NTFS、CIFS 或开启
+  casefold 的目录不区分大小写，或不接受部分合法的 ref 名，会使 ref 互相覆盖或
+  拉取失败。Worker 不检测这一点。
 - 第 9 节的亲和调度会让作业优先回到上次执行的 Worker，以复用缓存。
-- 缓存损坏时，直接删除并重建。
+- 打开缓存时检查它是否为 bare 仓库（`git rev-parse --is-bare-repository`），
+  Windows 上同时检查格式（第 8.10 节）。检查正常退出而输出不符时按缓存损坏
+  删除并重建。检查在取消、停止或超时期间被结束或以非零退出时，按第 9.3 节的
+  中断与 `TIMEOUT` 规则处理，保留缓存（现有代码在此情况下会删除缓存，是 M3
+  遗留问题，w2 修正）。其他非零退出暂按缓存损坏处理；其中 dubious ownership
+  （缓存目录的属主与 Worker 的运行账户不同）与"不是仓库"的退出码相同，如何
+  区分在 w2 实测确定（待验证）。
 
 ### 8.7 Git 运行环境加固
 
@@ -723,6 +733,19 @@ Server 记下下发的每个凭据的版本（`Run.credential_versions`、
   `WINDIR`、`COMSPEC`、`PATHEXT`；`TEMP`、`TMP` 指向运行的临时目录，`HOME`、
   `USERPROFILE` 指向运行内的隔离主目录（待验证）。
 - **askpass**：与 Linux 相同的 sh 脚本，由 Git for Windows 自带的 `sh` 执行。
+- **缓存仓库**：以 `--ref-format=reftable` 创建。打开缓存时的检查为
+  `git rev-parse --is-bare-repository --show-ref-format`，期望输出 `true` 与
+  `reftable`，格式为 `files` 时同样删除重建；Linux 的 git 下限（2.32）没有
+  `--show-ref-format`，只检查前者（第 8.6 节）。删除失败时间隔 1 秒再试，共尝试
+  5 次（杀毒软件等可能暂时占用文件），仍失败则该次运行以 `INTERNAL_ERROR` 失败
+  并说明原因。NTFS 默认不区分大小写，files 格式下 `main` 与 `Main` 会互相覆盖
+  或使 Git 崩溃，保留名（`con`）与 NTFS 不允许的字符（`"`、`|`）使整次拉取
+  失败。系统与全局配置已被隔离，处理 dubious ownership 的 `safe.directory` 只能
+  经 `-c` 设置（第 8.6 节，待验证）。
+- **启动检查**：Worker 启动时要求 Git for Windows ≥ 2.45（下限由 w2 在 2.45
+  上实测确认），并确认下面 ssh 一条所用的 `usr\bin\ssh.exe` 与运行 askpass
+  所需的 `sh` 存在（`sh` 的位置待验证），否则拒绝启动并说明原因（MinGit 等
+  精简发行版没有它们）。
 - **ssh**：`GIT_SSH_COMMAND` 使用 Git 安装目录下 `usr\bin\ssh.exe` 的绝对路径
   （由 `git --exec-path` 推出安装目录），与其他参数一样按 shell 规则转义（路径
   通常含空格），不使用 Windows 自带的 OpenSSH；第 8.9 节的选项不变。
@@ -1648,7 +1671,7 @@ Server 的网络相关配置（配置方式见第 17 节）：
 | 语言 | Python ≥ 3.15，`uv` 管理依赖；Linux 离线安装包自带 Python 运行时，Windows 使用主机上的 Python（第 18.4 节） |
 | Web 框架 | FastAPI + Pydantic |
 | 持久化 | SQLAlchemy 2 + Alembic；默认 SQLite（WAL 模式），支持 PostgreSQL |
-| Git | 系统 `git` CLI ≥ 2.32（LFS 扫描使用 `rev-list --filter=object:type`；Worker 启动时检查，不满足时拒绝启动）与 `git-lfs`（Worker 主机；Windows 上为 Git for Windows，含 git-lfs） |
+| Git | 系统 `git` CLI ≥ 2.32（LFS 扫描使用 `rev-list --filter=object:type`；Worker 启动时检查，不满足时拒绝启动）与 `git-lfs`（Worker 主机；Windows 上为 Git for Windows ≥ 2.45，含 git-lfs，见第 8.10 节） |
 | 部署配置 | pydantic-settings（YAML 文件与环境变量，见第 17 节） |
 | 前端 | Vue 3 + TypeScript + Vite，构建为静态 SPA，由 Server 托管 |
 | 质量门禁 | `ruff format`、`ruff check`、`mypy --strict`、`pytest`、`markdownlint`；前端 `vue-tsc`、ESLint、Vitest |
@@ -1912,7 +1935,7 @@ Linux 的构建环境中与 Linux 安装包一同构建（版本与哈希同样�
 
 - 主机要求：Windows 10 及以上或 Windows Server 2019 及以上，x86_64；Python 3.15
   x86_64（CPython 标准构建，为所有用户安装，不在用户目录下；安装途径在 w6
-  确认）；运行 Worker（含一体化）时需要 Git for Windows ≥ 2.32 x86_64，含
+  确认）；运行 Worker（含一体化）时需要 Git for Windows ≥ 2.45 x86_64，含
   git-lfs：`worker` 角色与 `-Service worker|all-in-one` 时缺少即拒绝，`server`
   角色只提示。
 - `install.ps1`（管理员运行，兼容 Windows PowerShell 5.1，可重复执行）：
