@@ -514,6 +514,11 @@ Code Syncer 是一个**自托管的 Git 同步中继平台**：
   离线安装包。内部区域通常无法访问互联网，MUST 支持完全离线安装。
 - Windows 上 MUST 完整支持 Server、Worker 与一体化部署，功能与 Linux 一致，
   而不只是 Worker。确实难以兼容的功能逐项评估，结论记录为 ADR。
+- Windows 只支持 x86_64，版本为 Windows 10 及以上、Windows Server 2019 及以上；
+  不提供 Windows 容器镜像。
+- Windows 上提供离线安装包，注册为系统服务是可选的。安装包不携带 Python 与
+  Git：安装时检查主机已安装的 Python 与 Git（Worker 需要）版本是否符合要求，
+  不符合时拒绝安装并给出安装指引。
 
 ### REQ-NFR-02 可靠性
 
