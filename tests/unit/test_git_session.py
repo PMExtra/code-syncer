@@ -1,4 +1,5 @@
 import os
+import shlex
 import subprocess
 import threading
 import time
@@ -82,7 +83,7 @@ def test_files_for_ssh_and_git_have_lf_line_ends_and_load_req_srv_03_adr_0025(
         keygens = ["ssh-keygen"]
         if IS_WINDOWS:
             git_ssh = windows_tool("usr", "bin", "ssh.exe")
-            assert git_ssh is not None and command.startswith(f"'{git_ssh.as_posix()}' ")
+            assert git_ssh is not None and shlex.split(command)[0] == git_ssh.as_posix()
             keygens = [str(git_ssh.with_name("ssh-keygen.exe"))]
             system = Path(os.environ.get("SYSTEMROOT", "C:/Windows"), "System32/OpenSSH")
             if (system / "ssh-keygen.exe").is_file():
