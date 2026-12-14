@@ -235,10 +235,12 @@ def _wsl_sshd(tmp: Path) -> Iterator[SshServer]:
         user = (tmp / "user").read_text().strip()
         yield _server(tmp, port, user, _wsl_path)
     finally:
-        wsl_dir = (tmp / "wsl-dir").read_text().strip() if (tmp / "wsl-dir").exists() else ""
-        if wsl_dir:
-            _wsl("sh", "-c", f'kill "$(cat {wsl_dir}/pid)"; rm -rf {wsl_dir}')
-        proc.terminate()
-        proc.wait(timeout=10)
-        if proc.stderr is not None:
-            proc.stderr.close()
+        try:
+            wsl_dir = (tmp / "wsl-dir").read_text().strip() if (tmp / "wsl-dir").exists() else ""
+            if wsl_dir:
+                _wsl("sh", "-c", f'kill "$(cat {wsl_dir}/pid)"; rm -rf {wsl_dir}')
+        finally:  # wsl.exe goes even if stopping sshd failed
+            proc.terminate()
+            proc.wait(timeout=10)
+            if proc.stderr is not None:
+                proc.stderr.close()
