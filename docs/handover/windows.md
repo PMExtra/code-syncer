@@ -2,7 +2,8 @@
 
 - 日期：2026-12-14
 - 读者：在 Windows 环境中接手适配工作的新会话。
-- 状态：w0 至 w5 已完成（合入情况见第 1 节），下一步是 w6。Windows 适配验收后删除本文件。
+- 状态：w0 至 w5 已完成；w6 已在宿主机上试装验证，服务与冒烟测试等待 Windows
+  Sandbox（合入情况见第 1 节）。Windows 适配验收后删除本文件。
 
 上一个会话在 macOS 上的容器里工作，它的会话记忆不会带到新环境，因此本文件
 同时记录了用户确认过的决定与工作流程。动手之前先读完本文件与 `AGENTS.md`。
@@ -224,9 +225,18 @@ w0 在 Windows 11（x86_64，Git for Windows 2.56.1）上实测，上面各项�
   Ctrl+Break 不送达 Git（w3，`CREATE_NO_WINDOW`，实测确认）。
 - w4、w5 已解决：`server/run_logs.py`（读写互斥、Windows 上的改名与删除重试）；
   测试中的 `sshd`（Windows 上改用 WSL 的 sshd，5 个 SSH 测试通过）。
+- w6：Windows 安装包的构建（`build.sh`）、`install.ps1`（含访问控制列表）与沙盒
+  冒烟测试（`smoke-windows.ps1`、`.wsb`）。在宿主机上以不提升权限的试装模式
+  （`-InstallRoot`/`-DataRoot`，复制到 `E:\cs-test` 的 Python）实测：拒绝用户
+  目录下的 Python、离线安装、启动器、配置与主密钥、重复安装、拒绝降级与角色
+  冲突、访问控制列表、启动与 Ctrl+Break 停止。未实测：以管理员安装到默认目录、
+  注册与停止服务、虚拟服务账户的访问（需要 Windows Sandbox，用户重启后可用，
+  并需提供 Python 3.15 与 Git for Windows 的离线安装程序）。`build.sh` 已在 WSL
+  中完整运行（装了 Node.js 20、npm 与 zstd，`ARCHS=x86_64`）：Linux 包中没有
+  Windows 的文件，Windows zip 含 33 个 wheel（含 `tzdata`）与 Shawl，两次构建的
+  zip 哈希相同；用这个 zip 在宿主机上试装、启动、打开 Web 界面并停止，均正常。
 - 未处理：`PUSH_COMMAND_BUDGET`（相关测试在 Windows 上通过，w7 用长 ref 名
-  再验证）；`packaging/`（w6）；主密钥、配置与数据目录的访问保护（Server 代码
-  不设权限，Linux 上同样由安装脚本负责，按 `ADR-0027` 草稿归 w6 的安装脚本）。
+  再验证）。
 
 Windows 上的测试基线（每个切片都与之对比）：
 
