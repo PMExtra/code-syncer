@@ -303,14 +303,19 @@ class GitHttpServer:
     # -- repository helpers (local plumbing, no network) --
 
     def git(self, repo: str, *args: str, stdin: str | None = None) -> str:
-        return subprocess.run(
+        # Bytes, not text mode: on Windows text mode writes \r\n, which plumbing such
+        # as ``update-ref --stdin`` rejects.
+        done = subprocess.run(
             ["git", "-C", str(self.root / repo), *args],
-            input=stdin,
-            text=True,
+            input=None if stdin is None else stdin.encode(),
             capture_output=True,
-            check=True,
             env={**os.environ, **GIT_ENV},
-        ).stdout.strip()
+        )
+        out = done.stdout.decode("utf-8", "surrogateescape")
+        if done.returncode != 0:
+            err = done.stderr.decode("utf-8", "replace")
+            raise subprocess.CalledProcessError(done.returncode, done.args, out, err)
+        return out.strip()
 
     def create_repo(self, name: str) -> str:
         path = self.root / f"{name}.git"
