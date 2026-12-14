@@ -75,8 +75,9 @@ def arg_batches(args: list[str], max_chars: int) -> list[list[str]]:
 
 
 MIN_GIT_VERSION = (2, 32)  # rev-list --filter=object:type (design §16, ADR-0023)
-# Caches use the reftable ref format on Windows (design §8.10, ADR-0025).
-MIN_GIT_VERSION_WINDOWS = (2, 45)
+# Caches use reftable (2.45); schannel with a server's own CA checks IP address names
+# from cURL 8.11, which Git for Windows ships from 2.47.1 (design §8.10, ADR-0025).
+MIN_GIT_VERSION_WINDOWS = (2, 48)
 
 
 _install_dir: list[Path] = []  # found once; a failed lookup is tried again

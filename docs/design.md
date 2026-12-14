@@ -742,10 +742,10 @@ Server 记下下发的每个凭据的版本（`Run.credential_versions`、
   或使 Git 崩溃，保留名（`con`）与 NTFS 不允许的字符（`"`、`|`）使整次拉取
   失败。系统与全局配置已被隔离，处理 dubious ownership 的 `safe.directory` 只能
   经 `-c` 设置（第 8.6 节，待验证）。
-- **启动检查**：Worker 启动时要求 Git for Windows ≥ 2.45（下限由 w2 在 2.45
-  上实测确认），并确认下面 ssh 一条所用的 `usr\bin\ssh.exe` 与运行 askpass
-  所需的 `sh` 存在（`sh` 的位置待验证），否则拒绝启动并说明原因（MinGit 等
-  精简发行版没有它们）。
+- **启动检查**：Worker 启动时要求 Git for Windows ≥ 2.48（reftable 需要 2.45；
+  schannel 对配置了 CA、以 IP 地址访问的服务器校验证书需要 2.47.1 起携带的
+  cURL 8.11，均已用便携版实测），并确认 Git 安装目录下有 `usr\bin\ssh.exe`
+  与 `usr\bin\sh.exe`，否则拒绝启动并说明原因（MinGit 等精简发行版没有它们）。
 - **ssh**：`GIT_SSH_COMMAND` 使用 Git 安装目录下 `usr\bin\ssh.exe` 的绝对路径
   （由 `git --exec-path` 推出安装目录），与其他参数一样按 shell 规则转义（路径
   通常含空格），不使用 Windows 自带的 OpenSSH；第 8.9 节的选项不变。
@@ -1676,7 +1676,7 @@ Server 的网络相关配置（配置方式见第 17 节）：
 | 语言 | Python ≥ 3.15，`uv` 管理依赖；Linux 离线安装包自带 Python 运行时，Windows 使用主机上的 Python（第 18.4 节） |
 | Web 框架 | FastAPI + Pydantic |
 | 持久化 | SQLAlchemy 2 + Alembic；默认 SQLite（WAL 模式），支持 PostgreSQL |
-| Git | 系统 `git` CLI ≥ 2.32（LFS 扫描使用 `rev-list --filter=object:type`；Worker 启动时检查，不满足时拒绝启动）与 `git-lfs`（Worker 主机；Windows 上为 Git for Windows ≥ 2.45，含 git-lfs，见第 8.10 节） |
+| Git | 系统 `git` CLI ≥ 2.32（LFS 扫描使用 `rev-list --filter=object:type`；Worker 启动时检查，不满足时拒绝启动）与 `git-lfs`（Worker 主机；Windows 上为 Git for Windows ≥ 2.48，含 git-lfs，见第 8.10 节） |
 | 部署配置 | pydantic-settings（YAML 文件与环境变量，见第 17 节） |
 | 前端 | Vue 3 + TypeScript + Vite，构建为静态 SPA，由 Server 托管 |
 | 质量门禁 | `ruff format`、`ruff check`、`mypy --strict`、`pytest`、`markdownlint`；前端 `vue-tsc`、ESLint、Vitest |
@@ -1940,7 +1940,7 @@ Linux 的构建环境中与 Linux 安装包一同构建（版本与哈希同样�
 
 - 主机要求：Windows 10 及以上或 Windows Server 2019 及以上，x86_64；Python 3.15
   x86_64（CPython 标准构建，为所有用户安装，不在用户目录下；安装途径在 w6
-  确认）；运行 Worker（含一体化）时需要 Git for Windows ≥ 2.45 x86_64，含
+  确认）；运行 Worker（含一体化）时需要 Git for Windows ≥ 2.48 x86_64，含
   git-lfs：`worker` 角色与 `-Service worker|all-in-one` 时缺少即拒绝，`server`
   角色只提示。
 - `install.ps1`（管理员运行，兼容 Windows PowerShell 5.1，可重复执行）：

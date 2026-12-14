@@ -84,14 +84,15 @@ def test_git_version_check_req_exe_05(monkeypatch: pytest.MonkeyPatch) -> None:
     assert "cannot read" in (version("nonsense\n") or "")
 
 
-def test_windows_needs_git_for_windows_2_45_with_its_ssh_req_nfr_01_adr_0025(
+def test_windows_needs_git_for_windows_2_48_with_its_ssh_req_nfr_01_adr_0025(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Windows caches use reftable (2.45) and Git's own ssh and sh (ADR-0025)."""
-    done = subprocess.CompletedProcess([], 0, stdout="git version 2.44.0.windows.1\n")
+    """Windows caches use reftable, schannel checks IP names from cURL 8.11, and git
+    runs its own ssh and sh (ADR-0025): Git for Windows 2.48."""
+    done = subprocess.CompletedProcess([], 0, stdout="git version 2.47.1.windows.1\n")
     monkeypatch.setattr(subprocess, "run", lambda *a, **k: done)
-    assert "2.45 or later" in (git_version_problem(windows=True) or "")
-    done.stdout = "git version 2.45.2.windows.1\n"
+    assert "2.48 or later" in (git_version_problem(windows=True) or "")
+    done.stdout = "git version 2.48.1.windows.1\n"
     present = {("usr", "bin", "ssh.exe"), ("usr", "bin", "sh.exe")}
     monkeypatch.setattr(
         git_module, "windows_tool", lambda *parts: Path("x") if parts in present else None

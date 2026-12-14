@@ -65,12 +65,14 @@ askpass 是 `#!/bin/sh` 脚本，SSH 命令行使用 `/dev/null` 并按 POSIX �
   停止或超时期间被结束或以非零退出时，按中断与 `TIMEOUT` 处理并保留缓存；其他非零退出暂按缓存
   损坏处理，其中 dubious ownership 与"不是仓库"如何区分在 w2 确定（待验证）。
   Linux 不变，仍用 files 后端。
-- **最低版本**：Git for Windows ≥ 2.45（reftable 自 2.45 起可用；`best-effort`
-  自 2.27 起可用），并须包含 git-lfs（安装时的默认组件）。Worker 启动时的版本
-  检查在 Windows 上同样要求 ≥ 2.45，并确认 `usr\bin\ssh.exe` 与运行 askpass
-  所需的 `sh` 存在（`sh` 的位置待验证；MinGit 等精简发行版没有它们）。下限以
-  实测为准：w2 用 2.45 的便携版（含其自带的 git-lfs）运行集成测试，不通过则
-  提高下限。Linux 的 git 仍为 ≥ 2.32。
+- **最低版本**：Git for Windows ≥ 2.48，并须包含 git-lfs（安装时的默认组件）。
+  reftable 自 2.45 起可用，`best-effort` 自 2.27 起可用；但 2.45 实测时，配置了
+  CA 的 Git 服务器以 IP 地址访问会失败（schannel 报 "CertGetNameString() failed
+  to match connection hostname"，cURL 8.11 修复，Git for Windows 2.47.1 起
+  携带）。2.47.1 与 2.48.1 的便携版实测通过，版本检查只比较主次版本，因此取
+  2.48。Worker 启动时的版本检查在 Windows 上同样要求 ≥ 2.48，并确认
+  `usr\bin\ssh.exe` 与运行 askpass 所需的 `sh` 存在（MinGit 等精简发行版没有
+  它们）。Linux 的 git 仍为 ≥ 2.32。
 
 ## 放弃的方案
 

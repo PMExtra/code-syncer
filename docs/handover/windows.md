@@ -46,11 +46,11 @@ Windows 适配（2026-12-14）：
     Windows Sandbox（用户已启用该功能）。
 12. `docs/` 只放有长期价值的结论，阶段性的过程信息不入库。
 13. w1 的 ADR 在 w2、w3 实测后再合入 `main`。
-14. Windows 的缓存仓库用 reftable，Git for Windows 最低 2.45；Linux 不变
+14. Windows 的缓存仓库用 reftable，Git for Windows 最低 2.48；Linux 不变
     （`ADR-0025`）。NTFS 上 files 格式的 ref 会因大小写冲突互相覆盖或使 Git
     崩溃，保留名与非法字符使整次拉取失败；不采用自动开启目录大小写敏感。
-    Worker 启动检查在 Windows 上要求 ≥ 2.45；w2 用 2.45 的便携版（含自带的
-    git-lfs）运行集成测试确认下限。缓存检查与删除重建的规则见设计第 8.6、
+    Worker 启动检查在 Windows 上要求 ≥ 2.48（2.45 便携版实测：IP 地址访问
+    配置了 CA 的服务器失败，见 `ADR-0025`；2.47.1 与 2.48.1 通过）。缓存检查与删除重建的规则见设计第 8.6、
     8.10 节；其中过渡期规则留给 w2 实测确定的细节：dubious ownership 在 Linux
     上删除失败怎么处理、属主问题在 `cache_root` 上时重建后是否仍然出现、启动时
     是否检查 git-lfs 组件。Linux 不加检测，设计中写明缓存目录要在
@@ -238,8 +238,8 @@ SIGTERM（`test_shutdown` 两个）与测试中的 `kill -TERM $PPID` 别名。
 
 w2 留下、需要另行实测的：
 
-- Git for Windows 的下限 2.45 只在 2.56 上验证过；用 2.45 的便携版跑集成测试
-  需要下载并解压它（等用户同意）。
+- Git for Windows 的下限：用户同意后已用 2.45.2、2.47.1、2.48.1 的便携版实测，
+  定为 2.48（见第 2 节第 14 条）。
 - dubious ownership：需要缓存目录属主与运行账户不同，在 w6 的沙盒中用服务
   账户实测。
 - Windows 上的 SSH 只验证了命令行与私钥（两个 ssh-keygen 都能加载），没有端到端
