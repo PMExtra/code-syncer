@@ -34,6 +34,7 @@
 | [ADR-0024](./0024-packaging.md) | 交付：离线安装包与容器镜像 | 已接受 |
 | [ADR-0025](./0025-windows-git-environment.md) | Windows 上的 Git 运行环境 | 已接受 |
 | [ADR-0026](./0026-windows-cancel-and-stop.md) | Windows 上的取消与停止 | 已接受 |
+| [ADR-0027](./0027-windows-delivery.md) | Windows 交付：离线安装包、可选服务与文件保护 | 提议 |
 
 ## 模板
 
