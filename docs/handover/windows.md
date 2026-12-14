@@ -2,7 +2,7 @@
 
 - 日期：2026-12-14
 - 读者：在 Windows 环境中接手适配工作的新会话。
-- 状态：w0 至 w3 已完成（合入情况见第 1 节），下一步是 w4。Windows 适配验收后删除本文件。
+- 状态：w0 至 w5 已完成（合入情况见第 1 节），下一步是 w6。Windows 适配验收后删除本文件。
 
 上一个会话在 macOS 上的容器里工作，它的会话记忆不会带到新环境，因此本文件
 同时记录了用户确认过的决定与工作流程。动手之前先读完本文件与 `AGENTS.md`。
@@ -222,8 +222,11 @@ w0 在 Windows 11（x86_64，Git for Windows 2.56.1）上实测，上面各项�
   Object，`worker/winjob.py`；POSIX 的函数改名为 `_kill_posix_group`）；
   Windows 上"被中断"的判定（w3）；`cli.py` 注册 `SIGBREAK`（w3）；Ctrl+C 与
   Ctrl+Break 不送达 Git（w3，`CREATE_NO_WINDOW`，实测确认）。
-- 未处理：`server/run_logs.py`（w4）；`PUSH_COMMAND_BUDGET`（相关测试在 Windows
-  上通过，w7 用长 ref 名再验证）；`packaging/`（w6）；测试中的 `sshd`（w5）。
+- w4、w5 已解决：`server/run_logs.py`（读写互斥、Windows 上的改名与删除重试）；
+  测试中的 `sshd`（Windows 上改用 WSL 的 sshd，5 个 SSH 测试通过）。
+- 未处理：`PUSH_COMMAND_BUDGET`（相关测试在 Windows 上通过，w7 用长 ref 名
+  再验证）；`packaging/`（w6）；主密钥、配置与数据目录的访问保护（Server 代码
+  不设权限，Linux 上同样由安装脚本负责，按 `ADR-0027` 草稿归 w6 的安装脚本）。
 
 Windows 上的测试基线（每个切片都与之对比）：
 
@@ -234,6 +237,7 @@ Windows 上的测试基线（每个切片都与之对比）：
 | w2 之后 | 385 通过、5 失败、5 跳过 | 385 通过、5 失败、5 跳过 |
 | w3 之后 | 392 通过、5 跳过 | 392 通过、5 跳过 |
 | w4 之后 | 400 通过、5 跳过 | 400 通过、5 跳过 |
+| w5 之后 | 407 通过 | 407 通过 |
 
 w0 的 SQLite 一行合计 383：SSH 测试在数据库夹具（alembic 的 `%` 问题）就已
 报错，没有走到跳过。
