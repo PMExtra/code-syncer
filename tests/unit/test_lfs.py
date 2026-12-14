@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import signal
 import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
@@ -11,6 +13,7 @@ import pytest
 
 import code_syncer.worker.git as git_module
 from code_syncer.worker.git import (
+    IS_WINDOWS,
     Canceled,
     Control,
     GitError,
@@ -112,31 +115,40 @@ def test_git_ended_from_outside_while_stopping_is_an_interruption_req_exe_03(
     tmp_path: Path,
 ) -> None:
     """A git that a signal from elsewhere ends as the run is being stopped is the
-    interruption, not a git failure to classify (design §9.3). One that exits by itself
-    keeps its result: a push that failed for some refs has still delivered the others."""
+    interruption, not a git failure to classify (design §9.3). On POSIX one that exits
+    by itself keeps its result: a push that failed for some refs has still delivered
+    the others. Windows cannot tell the two apart, so there any failure while stopping
+    is the interruption and only a git that succeeds keeps its result (ADR-0026)."""
     control = Control(deadline=time.monotonic() + 60)
+    stopping = True
 
     def stop_as_git_starts(line: str) -> None:
-        if line.startswith("$ git"):
+        if stopping and line.startswith("$ git"):
             control.cancel.set()
 
+    # The alias's shell is git's child. On POSIX it signals git, as systemd would; on
+    # Windows, where it cannot reach git's process, git fails as it would when ended.
+    ended = "!exit 3" if IS_WINDOWS else "!kill -TERM $PPID"
     session = GitSession(control, stop_as_git_starts, [])
     try:
         for check in (True, False):
             control.cancel.clear()
             with pytest.raises(Canceled):
-                # The alias's shell is git's child: it signals git, as systemd would.
-                session.run(
-                    ["-c", "alias.die=!kill -TERM $PPID", "die"],
-                    cwd=tmp_path,
-                    check=check,
-                )
+                session.run(["-c", f"alias.die={ended}", "die"], cwd=tmp_path, check=check)
+        stopping = False  # git succeeds, cancel or not: a slow start must not matter
         control.cancel.clear()
+        assert session.run(["version"], cwd=tmp_path).returncode == 0
+        stopping = True
         missing = ["rev-parse", "--verify", "refs/none"]
-        assert session.run(missing, cwd=tmp_path, check=False).returncode == 128
         control.cancel.clear()
-        with pytest.raises(GitError):
-            session.run(missing, cwd=tmp_path)
+        if IS_WINDOWS:
+            with pytest.raises(Canceled):
+                session.run(missing, cwd=tmp_path, check=False)
+        else:
+            assert session.run(missing, cwd=tmp_path, check=False).returncode == 128
+            control.cancel.clear()
+            with pytest.raises(GitError):
+                session.run(missing, cwd=tmp_path)
     finally:
         session.close()
 
@@ -154,3 +166,36 @@ def test_cancel_stops_git_helpers_req_exe_05(tmp_path: Path) -> None:
         assert time.monotonic() - started < 10
     finally:
         session.close()
+
+
+@pytest.mark.skipif(not IS_WINDOWS, reason="console control events are Windows'")
+def test_ctrl_break_reaches_the_worker_not_its_git_adr_0026(tmp_path: Path) -> None:
+    """Ctrl+Break and Ctrl+C go to every process on a console. git runs on its own
+    hidden console, so only the worker sees them and decides how git ends, as
+    KillMode=mixed does under systemd (ADR-0026)."""
+    script = tmp_path / "child.py"
+    script.write_text(
+        "import signal, sys, time\n"
+        "from code_syncer.worker.git import Control, GitSession\n"
+        "signal.signal(signal.SIGBREAK, lambda *_: print('break', flush=True))\n"
+        "s = GitSession(Control(time.monotonic() + 60), lambda _: None, [])\n"
+        "print('ready', flush=True)\n"
+        "r = s.run(['-c', 'alias.slow=!sleep 3; echo done', 'slow'], cwd=s.root)\n"
+        "print(r.returncode, r.stdout.strip(), flush=True)\n"
+        "s.close()\n"
+    )
+    child = subprocess.Popen(
+        [sys.executable, str(script)],
+        stdout=subprocess.PIPE,
+        text=True,
+        creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0),
+    )
+    try:
+        assert child.stdout is not None
+        assert child.stdout.readline().strip() == "ready"
+        time.sleep(1)  # git is running its alias by now
+        child.send_signal(getattr(signal, "CTRL_BREAK_EVENT", 0))
+        out, _ = child.communicate(timeout=30)
+    finally:
+        child.kill()
+    assert out.split("\n")[:2] == ["break", "0 done"], out

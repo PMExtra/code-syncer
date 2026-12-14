@@ -26,11 +26,13 @@ import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 from code_syncer.core import ssh
 from code_syncer.core.errors import ErrorCode, match_git_error
 from code_syncer.core.protocol import RemoteSpec
 from code_syncer.core.redact import redact
+from code_syncer.worker import winjob
 
 log = logging.getLogger(__name__)
 
@@ -136,13 +138,19 @@ def git_version_problem(windows: bool = IS_WINDOWS) -> str | None:
     return None
 
 
-def _kill_group(proc: subprocess.Popen[bytes]) -> None:
-    killpg = getattr(os, "killpg", None)  # not on Windows
-    if killpg is None:
-        proc.kill()
-        return
-    with contextlib.suppress(ProcessLookupError):
-        killpg(proc.pid, signal.SIGKILL)
+def _kill_posix_group(proc: subprocess.Popen[bytes]) -> None:
+    """POSIX: git and everything it started (Windows uses a Job Object instead)."""
+    if sys.platform != "win32":
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(proc.pid, signal.SIGKILL)
+
+
+@dataclass
+class _Ender:
+    """How to end a started git with everything it started, and to let go of it."""
+
+    kill: Callable[[], None]
+    close: Callable[[], None]
 
 
 class GitError(Exception):
@@ -342,6 +350,45 @@ class GitSession:
         """The full command line ``run`` starts."""
         return ["git", *self._config(remote), *args]
 
+    def _start(self, cmd: list[str], **kwargs: Any) -> tuple[subprocess.Popen[bytes], _Ender]:
+        """Start git so that cancelling can also stop the helpers it starts (git-lfs,
+        git-remote-https, ssh), which hold its pipes open: its own process group on
+        POSIX, a Job Object on Windows (design §8.10, ADR-0026)."""
+        if sys.platform == "win32":
+            job = winjob.Job()
+            try:
+                proc = subprocess.Popen(
+                    cmd,
+                    stderr=subprocess.PIPE,
+                    creationflags=winjob.CREATE_SUSPENDED | winjob.CREATE_NO_WINDOW,
+                    **kwargs,
+                )
+            except BaseException:
+                job.close()
+                raise
+
+            def end() -> None:
+                if not job.terminate():
+                    # Closing the only handle ends the job all the same (kill on close).
+                    log.warning("TerminateJobObject refused; closing the job instead")
+                    job.close()
+                    with contextlib.suppress(OSError):  # and git itself, at the least
+                        proc.kill()
+
+            ender = _Ender(end, job.close)
+            try:
+                job.start(proc)
+            except BaseException as exc:  # also Ctrl+C: never leave git suspended
+                proc.kill()
+                proc.communicate()
+                job.close()
+                if isinstance(exc, winjob.JobError):
+                    raise GitError(ErrorCode.INTERNAL_ERROR, f"cannot start git: {exc}") from exc
+                raise
+            return proc, ender
+        proc = subprocess.Popen(cmd, stderr=subprocess.PIPE, start_new_session=True, **kwargs)
+        return proc, _Ender(lambda: _kill_posix_group(proc), lambda: None)
+
     def run(
         self,
         args: Sequence[str],
@@ -368,26 +415,28 @@ class GitSession:
             if stdin is not None:
                 stdin_file.write(stdin.encode())
                 stdin_file.seek(0)
-            proc = subprocess.Popen(
+            proc, end = self._start(
                 cmd,
                 cwd=cwd,
                 env=self._env(remote),
                 stdin=stdin_file if stdin is not None else subprocess.DEVNULL,
                 stdout=out_file if stdout_to is not None else subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                # Its own process group: cancelling must also stop helpers git starts
-                # (git-lfs, git-remote-https, ssh), which hold the pipes open.
-                start_new_session=True,
             )
-            while True:
-                try:
-                    raw_out, raw_err = proc.communicate(timeout=0.2)
-                    break
-                except subprocess.TimeoutExpired:
-                    if self.control.cancel.is_set() or time.monotonic() >= self.control.deadline:
-                        _kill_group(proc)
-                        proc.communicate()
-                        self.control.check()
+            try:
+                while True:
+                    try:
+                        raw_out, raw_err = proc.communicate(timeout=0.2)
+                        break
+                    except subprocess.TimeoutExpired:
+                        if (
+                            self.control.cancel.is_set()
+                            or time.monotonic() >= self.control.deadline
+                        ):
+                            end.kill()
+                            proc.communicate()
+                            self.control.check()
+            finally:
+                end.close()
         # Ref names are bytes to git. A name that is not UTF-8 comes out escaped
         # (``\xNN``), which no valid ref name contains, so it fails alone as an
         # invalid name instead of breaking the decoding of the whole listing.
@@ -397,10 +446,13 @@ class GitSession:
         if err.strip() and not (quiet and proc.returncode != 0):
             self.log(err.rstrip())
         result = GitResult(proc.returncode, out, err, raw_out if raw else b"")
-        if proc.returncode < 0 and self.control.cancel.is_set():
+        if self.control.cancel.is_set() and (
+            proc.returncode < 0 or (sys.platform == "win32" and proc.returncode != 0)
+        ):
             # A signal from elsewhere ended git as the run was being stopped (one sent
             # to the whole service, say): that is the interruption, not a git failure.
             # A git that exited by itself keeps its result, such as a push's refs.
+            # Windows cannot tell "ended" from "failed": any failure counts (ADR-0026).
             raise Canceled()
         if check and proc.returncode != 0:
             raise self.error(err, limit=2000)

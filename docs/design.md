@@ -759,11 +759,11 @@ Server 记下下发的每个凭据的版本（`Run.credential_versions`、
   记录警告，并删除没有子目录的过期锁文件。Worker 停止时（含 Ctrl+C）在所有
   运行结束后先删除子目录、再删除锁文件。路径以 `/` 分隔传给
   ssh；第 8.9 节对空白、`%`、`$`、引号的限制不变，`\` 不再出现。
-- **结束 Git**：Git 放入设置了 `KILL_ON_JOB_CLOSE` 的 Job Object：以
-  `CREATE_SUSPENDED` 启动、放入后再恢复运行，或经 `CreateProcess` 以
-  `PROC_THREAD_ATTRIBUTE_JOB_LIST` 在创建时放入（w3 选定）。取消、超时与停止时
-  以非零退出码结束整个 Job（待验证）。Git 以 `CREATE_NO_WINDOW` 启动，Worker
-  所在控制台的 Ctrl+C 与 Ctrl+Break 不送达 Git（待验证）。
+- **结束 Git**：Git 以 `CREATE_SUSPENDED` 与 `CREATE_NO_WINDOW` 启动，放入设置了
+  `KILL_ON_JOB_CLOSE` 的 Job Object 后经 `NtResumeProcess` 恢复运行；取消、超时
+  与停止时以退出码 1 结束整个 Job，Git 启动的 git-lfs、`git-remote-https`、ssh
+  一并结束。Git 有自己的隐藏控制台，Worker 所在控制台的 Ctrl+C 与 Ctrl+Break
+  不送达 Git（均已实测）。
 - **中断的判定**：Worker 因取消或停止而结束的 Git 一律按中断处理，不看返回码；
   因超时而结束的记为 `TIMEOUT`；取消或停止与超时同时成立时按取消或停止处理
   （与 Linux 相同）；取消或停止期间以非零返回码自行退出的 Git 同样按中断处理；

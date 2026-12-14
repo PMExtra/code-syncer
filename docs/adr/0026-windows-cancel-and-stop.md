@@ -1,6 +1,6 @@
 # ADR-0026 Windows 上的取消与停止
 
-- 状态：提议（w3 实测后定稿）
+- 状态：提议（w3 已实测；与 w2、w3 一同合入时定稿）
 - 日期：2026-12-14
 
 ## 背景
@@ -21,12 +21,12 @@ Windows 上不会被送达，`Popen.send_signal(SIGTERM)` 等于直接终止进�
 - **Job Object**：Windows 上每个 Git 进程放入一个独立的 Job Object（经
   `ctypes` 调用 Win32 API，不增加依赖），设置 `KILL_ON_JOB_CLOSE`。取消、超时与
   停止时结束整个 Job，Git 启动的子进程一并结束；Worker 异常退出、句柄关闭时
-  系统同样结束它们。结束 Job 时使用非零退出码（待验证）。
+  系统同样结束它们。结束 Job 时使用退出码 1，被结束的 Git 不会像成功一样以 0
+  退出。
 - **先挂起再放入 Job**：Git 以 `CREATE_SUSPENDED` 启动，放入 Job 后再恢复运行，
   避免在放入之前就已派生的子进程逃出 Job。标准库关闭了主线程句柄，不能用
-  `ResumeThread`，因此经 `ctypes` 调用 `NtResumeProcess`。备选方案是经 `ctypes`
-  直接调用 `CreateProcess`，以 `PROC_THREAD_ATTRIBUTE_JOB_LIST`（Windows 10
-  起）在创建时就放入 Job。w3 实测后选定；两者都不可行时与用户讨论。
+  `ResumeThread`，因此经 `ctypes` 调用 `NtResumeProcess`（w3 实测可用；备选的
+  `PROC_THREAD_ATTRIBUTE_JOB_LIST` 不再需要）。
 - **Git 不接收控制台事件**：Git 以 `CREATE_NO_WINDOW` 启动，使用自己的隐藏
   控制台，Worker 所在控制台的 Ctrl+C 与 Ctrl+Break 都只送达 Worker，由 Worker
   按第 9.3 节结束 Git。（`CREATE_NEW_PROCESS_GROUP` 只屏蔽 Ctrl+C，不屏蔽从
@@ -63,13 +63,12 @@ Windows 上不会被送达，`Popen.send_signal(SIGTERM)` 等于直接终止进�
 
 - `worker/git.py` 的进程启动与结束按平台分支；Windows 部分经 `ctypes` 调用
   `CreateJobObject`、`SetInformationJobObject`、`AssignProcessToJobObject`、
-  `TerminateJobObject` 与 `NtResumeProcess`（或备选方案中的 `CreateProcess`
-  与 `PROC_THREAD_ATTRIBUTE_JOB_LIST`，w3 选定）。
+  `TerminateJobObject` 与 `NtResumeProcess`（`worker/winjob.py`）。
 - 取消或停止期间自行失败的 Git 在 Windows 上记为中断而不是失败，比 Linux 略宽。
 - 集成测试在 Windows 上用 `CTRL_BREAK_EVENT` 停止服务进程（服务进程以
   `CREATE_NEW_PROCESS_GROUP` 启动），代替 SIGTERM；同时验证 Git 收不到该事件。
-- `cli.main` 需要为 `server`、`worker` 与 `all-in-one` 像处理 SIGTERM 一样
-  注册 `SIGBREAK` 的处理函数（目前只处理 SIGTERM 与 Ctrl+C）。否则独立 Worker
+- `cli.main` 为 `server`、`worker` 与 `all-in-one` 像处理 SIGTERM 一样注册
+  `SIGBREAK` 的处理函数。否则独立 Worker
   直接被结束，不上报被中断的运行（由租约过期回收）；`server`（以及一体化在停止
   期间再次收到信号时）由 uvicorn 停止后恢复原处理函数并再次触发该信号，进程以
   非零状态退出。一体化"先停内置 Worker 再停 Server"的顺序同样适用。
