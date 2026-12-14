@@ -16,9 +16,9 @@ from __future__ import annotations
 
 import json
 import os
-import resource
 import statistics
 import subprocess
+import sys
 import threading
 import time
 from collections.abc import Iterator
@@ -69,16 +69,16 @@ class Meter:
         timings = {
             "wall_s": round(time.perf_counter() - wall, 3),
             "cpu_s": round(time.process_time() - cpu, 3),
-            "child_cpu_s": round(_child_cpu() - children, 3),
+            "child_cpu_s": (
+                None if children is None else round((_child_cpu() or 0.0) - children, 3)
+            ),
         }
         extra = dict(record)
         record.clear()
         record.update(timings, **extra)
 
     def write(self) -> None:
-        self.results["peak_rss_mb"] = round(
-            resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024, 1
-        )
+        self.results["peak_rss_mb"] = _peak_rss_mb()
         self.results["database_bytes"] = _database_bytes(self.p)
         OUT.mkdir(parents=True, exist_ok=True)
         path = OUT / f"{self.results['database']}-{self.name}.json"
@@ -86,9 +86,23 @@ class Meter:
         print(f"\n{path}:\n{json.dumps(self.results, indent=2)}")
 
 
-def _child_cpu() -> float:
+def _peak_rss_mb() -> float | None:
+    """Not measured on Windows, which has no ``resource`` module."""
+    if sys.platform == "win32":
+        return None
+    import resource
+
+    return round(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024, 1)
+
+
+def _child_cpu() -> float | None:
+    """CPU time of finished child processes; None on Windows (not measured there)."""
+    if sys.platform == "win32":
+        return None
+    import resource
+
     usage = resource.getrusage(resource.RUSAGE_CHILDREN)
-    return usage.ru_utime + usage.ru_stime
+    return float(usage.ru_utime + usage.ru_stime)
 
 
 def _dialect(p: Platform) -> str:
