@@ -13,8 +13,10 @@ MIGRATIONS_DIR = Path(__file__).parent / "migrations"
 
 def alembic_config(url: str) -> Config:
     cfg = Config()
-    cfg.set_main_option("script_location", str(MIGRATIONS_DIR))
-    cfg.set_main_option("sqlalchemy.url", url)
+    # Options go through configparser interpolation, where % is special. URLs of
+    # SQLite files carry percent-encoded paths (every Windows path: C%3A%5C...).
+    cfg.set_main_option("script_location", str(MIGRATIONS_DIR).replace("%", "%%"))
+    cfg.set_main_option("sqlalchemy.url", url.replace("%", "%%"))
     return cfg
 
 
