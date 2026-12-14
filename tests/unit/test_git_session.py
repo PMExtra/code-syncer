@@ -1,8 +1,16 @@
+import os
+import subprocess
 import threading
 import time
+from pathlib import Path
 
+import pytest
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import ed25519
+
+import code_syncer.worker.git as git_module
 from code_syncer.core.protocol import CredentialSpec, RemoteSpec
-from code_syncer.worker.git import Control, GitSession
+from code_syncer.worker.git import IS_WINDOWS, Control, GitSession, windows_tool
 
 
 def _remote(url: str) -> RemoteSpec:
@@ -35,3 +43,142 @@ def test_slow_command_with_stdin() -> None:
     finally:
         session.close()
     assert result.stdout.strip() == "5000"
+
+
+def test_files_for_ssh_and_git_have_lf_line_ends_and_load_req_srv_03_adr_0025(
+    tmp_path: Path,
+) -> None:
+    """Keys, known_hosts and askpass are written as bytes: on Windows a text-mode write
+    gives CRLF, which ssh rejects ("invalid format"). The key must load in ssh-keygen,
+    on Windows in Git's own and, with the key's ACL, also in Windows' OpenSSH."""
+    key = ed25519.Ed25519PrivateKey.generate()
+    pem = key.private_bytes(
+        serialization.Encoding.PEM,
+        serialization.PrivateFormat.OpenSSH,
+        serialization.NoEncryption(),
+    ).decode()
+    host = key.public_key().public_bytes(
+        serialization.Encoding.OpenSSH, serialization.PublicFormat.OpenSSH
+    )
+    remote = RemoteSpec(
+        id="r",
+        role="source",
+        name="r",
+        url="ssh://git@example.com/x.git",
+        provider="generic",
+        credential=CredentialSpec(kind="ssh_key", username="git", secret=pem),
+        ssh_known_hosts=host.decode(),
+    )
+    control = Control(deadline=time.monotonic() + 60, cancel=threading.Event())
+    session = GitSession(control, lambda _: None, [], scratch=tmp_path / "scratch")
+    try:
+        command = session._ssh_command(remote)
+        assert session.root.parent == tmp_path / "scratch"
+        written = [*session.root.glob("ssh-key-*"), *session.root.glob("known-hosts-*")]
+        for path in [*written, session.askpass]:
+            assert b"\r" not in path.read_bytes(), path
+        key_file = next(session.root.glob("ssh-key-*"))
+        assert key_file.as_posix() in command  # ssh on Windows takes C:/... paths
+        keygens = ["ssh-keygen"]
+        if IS_WINDOWS:
+            git_ssh = windows_tool("usr", "bin", "ssh.exe")
+            assert git_ssh is not None and command.startswith(f"'{git_ssh.as_posix()}' ")
+            keygens = [str(git_ssh.with_name("ssh-keygen.exe"))]
+            system = Path(os.environ.get("SYSTEMROOT", "C:/Windows"), "System32/OpenSSH")
+            if (system / "ssh-keygen.exe").is_file():
+                keygens.append(str(system / "ssh-keygen.exe"))
+        for keygen in keygens:
+            done = subprocess.run([keygen, "-y", "-f", str(key_file)], capture_output=True)
+            assert done.returncode == 0, (keygen, done.stderr)
+    finally:
+        session.close()
+
+
+def test_windows_tls_and_environment_req_nfr_01_adr_0025(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """On Windows git uses schannel (the Windows certificate store), with revocation
+    checked on a best-effort basis; a server's own CA needs schannelUseSSLCAInfo. The
+    environment carries SYSTEMROOT, without which git cannot open a connection."""
+    monkeypatch.setattr(git_module, "IS_WINDOWS", True)
+    monkeypatch.setenv("SYSTEMROOT", "C:\\Windows")
+    monkeypatch.setenv("APPDATA", "C:\\Users\\u\\AppData\\Roaming")
+    control = Control(deadline=time.monotonic() + 60, cancel=threading.Event())
+    session = GitSession(control, lambda _: None, [])
+    try:
+        plain = session._config(_remote("https://git.example/x.git"))
+        with_ca = session._config(
+            _remote("https://git.example/x.git").model_copy(update={"ca_bundle": "PEM"})
+        )
+        env = session._env(_remote("https://git.example/x.git"))
+    finally:
+        session.close()
+    assert "http.sslBackend=schannel" in plain
+    assert "http.schannelCheckRevoke=best-effort" in plain
+    assert "http.schannelUseSSLCAInfo=true" not in plain
+    assert "http.schannelUseSSLCAInfo=true" in with_ca
+    assert any(opt.startswith("http.sslCAInfo=") for opt in with_ca)
+    assert env["SYSTEMROOT"] == "C:\\Windows"
+    assert "APPDATA" not in env  # the host account's profile stays out
+    assert env["TEMP"] == env["TMP"] == str(session.tmp)
+    assert env["HOME"] == env["USERPROFILE"] == str(session.home)
+
+
+def test_linux_keeps_openssl_defaults_req_nfr_01_adr_0025(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(git_module, "IS_WINDOWS", False)
+    monkeypatch.setenv("SYSTEMROOT", "C:\\Windows")
+    control = Control(deadline=time.monotonic() + 60, cancel=threading.Event())
+    session = GitSession(control, lambda _: None, [])
+    try:
+        config = session._config(_remote("https://git.example/x.git"))
+        env = session._env(_remote("https://git.example/x.git"))
+    finally:
+        session.close()
+    assert not any("sslBackend" in opt or "schannel" in opt for opt in config)
+    assert "SYSTEMROOT" not in env and "USERPROFILE" not in env
+
+
+def test_git_install_dir_is_looked_up_again_after_a_failure_adr_0025(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """One slow ``git --exec-path`` must not disable SSH for the worker's lifetime."""
+    monkeypatch.setattr(git_module, "_install_dir", [])
+    answers: list[object] = [subprocess.TimeoutExpired("git", 30), "C:/G/mingw64/libexec/git-core"]
+
+    def run(*_: object, **__: object) -> subprocess.CompletedProcess[str]:
+        answer = answers.pop(0)
+        if isinstance(answer, BaseException):
+            raise answer
+        return subprocess.CompletedProcess([], 0, stdout=f"{answer}\n")
+
+    monkeypatch.setattr(subprocess, "run", run)
+    assert git_module.git_install_dir() is None
+    assert git_module.git_install_dir() == Path("C:/G")
+    assert git_module.git_install_dir() == Path("C:/G")  # found once, kept
+
+
+def test_a_key_whose_access_cannot_be_restricted_is_removed_adr_0025(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def refuse(path: Path) -> None:
+        raise subprocess.CalledProcessError(5, "icacls")
+
+    monkeypatch.setattr(git_module, "IS_WINDOWS", True)
+    monkeypatch.setattr(git_module, "_restrict_to_owner", refuse)
+    remote = _remote("ssh://git@example.com/x.git").model_copy(
+        update={
+            "credential": CredentialSpec(kind="ssh_key", username="git", secret="k"),
+            "ssh_known_hosts": "",
+        }
+    )
+    control = Control(deadline=time.monotonic() + 60, cancel=threading.Event())
+    session = GitSession(control, lambda _: None, [])
+    try:
+        with pytest.raises(git_module.GitError) as caught:
+            session._ssh_command(remote)
+        assert "cannot restrict access to the SSH key" in caught.value.message
+        assert not list(session.root.glob("ssh-key-*"))
+    finally:
+        session.close()

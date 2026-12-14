@@ -10,12 +10,16 @@
 from __future__ import annotations
 
 import contextlib
+import functools
+import logging
 import os
 import re
 import shlex
 import shutil
 import signal
+import stat
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -27,6 +31,8 @@ from code_syncer.core import ssh
 from code_syncer.core.errors import ErrorCode, match_git_error
 from code_syncer.core.protocol import RemoteSpec
 from code_syncer.core.redact import redact
+
+log = logging.getLogger(__name__)
 
 ASKPASS_SCRIPT = """#!/bin/sh
 case "$1" in
@@ -45,6 +51,10 @@ PASSTHROUGH_ENV = (
     "no_proxy",
     "TMPDIR",
 )
+# Windows needs these for any network access (SYSTEMROOT) and to start helpers
+# (design §8.10, ADR-0025). TEMP/TMP and the home directories point into the run instead.
+WINDOWS_PASSTHROUGH_ENV = ("SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT")
+IS_WINDOWS = os.name == "nt"
 
 
 def is_plain_http(remote: RemoteSpec) -> bool:
@@ -65,9 +75,42 @@ def arg_batches(args: list[str], max_chars: int) -> list[list[str]]:
 
 
 MIN_GIT_VERSION = (2, 32)  # rev-list --filter=object:type (design §16, ADR-0023)
+# Caches use the reftable ref format on Windows (design §8.10, ADR-0025).
+MIN_GIT_VERSION_WINDOWS = (2, 45)
 
 
-def git_version_problem() -> str | None:
+_install_dir: list[Path] = []  # found once; a failed lookup is tried again
+
+
+def git_install_dir() -> Path | None:
+    """The Git for Windows installation the git on PATH belongs to, or None."""
+    if _install_dir:
+        return _install_dir[0]
+    try:
+        out = subprocess.run(
+            ["git", "--exec-path"], capture_output=True, text=True, check=True, timeout=30
+        ).stdout.strip()
+    except OSError, subprocess.SubprocessError:
+        return None
+    parents = Path(out).parents  # <install>/mingw64/libexec/git-core
+    if not out or len(parents) < 3:
+        return None
+    _install_dir.append(parents[2])
+    return parents[2]
+
+
+def windows_tool(*parts: str) -> Path | None:
+    """A program shipped with Git for Windows, such as its ssh, if it is there."""
+    root = git_install_dir()
+    tool = root.joinpath(*parts) if root is not None else None
+    return tool if tool is not None and tool.is_file() else None
+
+
+GIT_SSH = ("usr", "bin", "ssh.exe")  # Git's own ssh, never Windows' OpenSSH
+GIT_SH = ("usr", "bin", "sh.exe")  # runs the askpass script
+
+
+def git_version_problem(windows: bool = IS_WINDOWS) -> str | None:
     """Why the git on PATH cannot serve a worker, or None when it can."""
     try:
         out = subprocess.run(
@@ -78,9 +121,17 @@ def git_version_problem() -> str | None:
     found = re.search(r"(\d+)\.(\d+)", out)
     if found is None:
         return f"cannot read the git version from {out.strip()!r}"
-    if (int(found[1]), int(found[2])) < MIN_GIT_VERSION:
-        need = ".".join(map(str, MIN_GIT_VERSION))
+    minimum = MIN_GIT_VERSION_WINDOWS if windows else MIN_GIT_VERSION
+    if (int(found[1]), int(found[2])) < minimum:
+        need = ".".join(map(str, minimum))
         return f"git {need} or later is required, found {out.strip()!r}"
+    if windows:
+        for tool in (GIT_SSH, GIT_SH):
+            if windows_tool(*tool) is None:
+                return (
+                    f"{'/'.join(tool)} is missing from the Git for Windows installation:"
+                    " install the full Git for Windows (not MinGit)"
+                )
     return None
 
 
@@ -130,18 +181,28 @@ class GitSession:
     """Scratch space for one run: isolated HOME, askpass script, CA files."""
 
     def __init__(
-        self, control: Control, log: Callable[[str], None], secrets: Sequence[str]
+        self,
+        control: Control,
+        log: Callable[[str], None],
+        secrets: Sequence[str],
+        scratch: Path | None = None,
     ) -> None:
+        """``scratch`` is where the run directory goes (the system temp dir if None);
+        on Windows the worker keeps it under its own directory (design §8.10)."""
         self.control = control
         self._log = log
         self.secrets = list(secrets)
-        self.root = Path(tempfile.mkdtemp(prefix="code-syncer-run-"))
+        if scratch is not None:
+            scratch.mkdir(parents=True, exist_ok=True)
+        self.root = Path(tempfile.mkdtemp(prefix="code-syncer-run-", dir=scratch))
         self.home = self.root / "home"
         self.hooks = self.root / "hooks"
+        self.tmp = self.root / "tmp"
         self.home.mkdir()
         self.hooks.mkdir()
+        self.tmp.mkdir()
         self.askpass = self.root / "askpass.sh"
-        self.askpass.write_text(ASKPASS_SCRIPT)
+        _write_lf(self.askpass, ASKPASS_SCRIPT)
         self.askpass.chmod(0o700)
         self._ca_files: dict[str, Path] = {}
         self._ssh_commands: dict[str, str] = {}
@@ -164,7 +225,7 @@ class GitSession:
         path = self._ca_files.get(remote.id)
         if path is None:
             path = self.root / f"ca-{remote.id}.pem"
-            path.write_text(remote.ca_bundle)
+            _write_lf(path, remote.ca_bundle)
             self._ca_files[remote.id] = path
         return path
 
@@ -174,18 +235,28 @@ class GitSession:
         if command is not None:
             return command
         address = ssh.parse_address(remote.url)
-        if re.search(r"[\s%$'\"\\]", str(self.root)):
+        root = self.root.as_posix()  # ssh on Windows takes C:/... paths
+        if re.search(r"[\s%$'\"\\]", root):
             # ssh expands % and $ in these paths and splits and unquotes known-hosts paths.
             raise GitError(
                 ErrorCode.INTERNAL_ERROR,
                 f"the temp directory {self.root} has a space, quote, \\, % or $: SSH cannot use it",
             )
         key = self.root / f"ssh-key-{remote.id}"
-        fd = os.open(key, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        with os.fdopen(fd, "w") as out:
-            out.write(ssh.normalize_key(remote.credential.secret))
+        fd = os.open(key, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _O_BINARY, 0o600)
+        with os.fdopen(fd, "wb") as out:  # bytes: ssh rejects a key with CRLF
+            out.write(ssh.normalize_key(remote.credential.secret).encode())
+        if IS_WINDOWS:
+            try:
+                _restrict_to_owner(key)
+            except (OSError, subprocess.SubprocessError) as exc:
+                with contextlib.suppress(OSError):  # close() removes it anyway
+                    key.unlink(missing_ok=True)
+                raise GitError(
+                    ErrorCode.INTERNAL_ERROR, f"cannot restrict access to the SSH key: {exc}"
+                ) from exc
         known = self.root / f"known-hosts-{remote.id}"
-        known.write_text(ssh.known_hosts_file(remote.ssh_known_hosts or "", address))
+        _write_lf(known, ssh.known_hosts_file(remote.ssh_known_hosts or "", address))
         options = [
             "IdentitiesOnly=yes",
             "IdentityAgent=none",
@@ -193,13 +264,19 @@ class GitSession:
             "PasswordAuthentication=no",
             "KbdInteractiveAuthentication=no",
             "StrictHostKeyChecking=yes",
-            f"UserKnownHostsFile={known}",
+            f"UserKnownHostsFile={known.as_posix()}",
             "GlobalKnownHostsFile=/dev/null",
             "ConnectTimeout=30",
             "ServerAliveInterval=15",
             "ServerAliveCountMax=4",
         ]
-        args = ["ssh", "-F", "/dev/null", "-i", str(key), "-l", remote.credential.username]
+        program = "ssh"
+        if IS_WINDOWS:
+            git_ssh = windows_tool(*GIT_SSH)
+            if git_ssh is None:
+                raise GitError(ErrorCode.INTERNAL_ERROR, "Git for Windows' ssh is missing")
+            program = git_ssh.as_posix()
+        args = [program, "-F", "/dev/null", "-i", key.as_posix(), "-l", remote.credential.username]
         for option in options:
             args += ["-o", option]
         command = shlex.join(args)
@@ -208,7 +285,10 @@ class GitSession:
 
     def _env(self, remote: RemoteSpec | None) -> dict[str, str]:
         credential = remote.credential if remote is not None else None
-        env = {k: os.environ[k] for k in PASSTHROUGH_ENV if k in os.environ}
+        names = PASSTHROUGH_ENV + (WINDOWS_PASSTHROUGH_ENV if IS_WINDOWS else ())
+        env = {k: os.environ[k] for k in names if k in os.environ}
+        if IS_WINDOWS:
+            env.update(TEMP=str(self.tmp), TMP=str(self.tmp), USERPROFILE=str(self.home))
         env.update(
             HOME=str(self.home),
             LC_ALL="C",
@@ -240,11 +320,17 @@ class GitSession:
             # A multiplexing ssh master would outlive the run and escape cancellation.
             "lfs.ssh.automultiplex=false",
         ]
+        if IS_WINDOWS:
+            # The Windows certificate store, as git elsewhere on the host would use;
+            # never the backend picked at install time (design §8.10, ADR-0025).
+            opts += ["http.sslBackend=schannel", "http.schannelCheckRevoke=best-effort"]
         if remote is not None and is_plain_http(remote):
             # Only remotes registered with an http:// URL may use plain HTTP (ADR-0013).
             opts.append("protocol.http.allow=always")
         ca = self._ca_file(remote) if remote is not None else None
         if ca is not None:
+            if IS_WINDOWS:  # schannel ignores sslCAInfo unless told to use it
+                opts.append("http.schannelUseSSLCAInfo=true")
             opts.append(f"http.sslCAInfo={ca}")
         args: list[str] = []
         for opt in opts:
@@ -318,3 +404,183 @@ class GitSession:
         if check and proc.returncode != 0:
             raise self.error(err, limit=2000)
         return result
+
+
+_O_BINARY = getattr(os, "O_BINARY", 0)  # Windows: no newline translation
+
+
+def _write_lf(path: Path, text: str) -> None:
+    """Write text with \n line ends on every platform: ssh and sh reject \r\n."""
+    path.write_bytes(text.encode())
+
+
+def _restrict_to_owner(path: Path) -> None:
+    """Windows: only the account running the worker may use the key (design §8.10).
+
+    Git's ssh does not need this to accept the key; it keeps other accounts out."""
+    subprocess.run(
+        ["icacls", str(path), "/inheritance:r", "/grant:r", f"*{_current_sid()}:F"],
+        capture_output=True,
+        check=True,
+        timeout=30,
+    )
+
+
+@functools.cache
+def _current_sid() -> str:
+    """The SID of the account this process runs as (also a virtual service account)."""
+    if sys.platform != "win32":
+        raise OSError("only on Windows")
+    import ctypes
+    from ctypes import wintypes
+
+    advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.LocalFree.argtypes = [ctypes.c_void_p]
+    advapi32.OpenProcessToken.argtypes = [
+        wintypes.HANDLE,
+        wintypes.DWORD,
+        ctypes.POINTER(wintypes.HANDLE),
+    ]
+    advapi32.GetTokenInformation.argtypes = [
+        wintypes.HANDLE,
+        ctypes.c_int,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        ctypes.POINTER(wintypes.DWORD),
+    ]
+    advapi32.ConvertSidToStringSidW.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(wintypes.LPWSTR),
+    ]
+    token = wintypes.HANDLE()
+    token_query, token_user = 0x0008, 1
+    if not advapi32.OpenProcessToken(
+        kernel32.GetCurrentProcess(), token_query, ctypes.byref(token)
+    ):
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        size = wintypes.DWORD()
+        advapi32.GetTokenInformation(token, token_user, None, 0, ctypes.byref(size))
+        buffer = ctypes.create_string_buffer(size.value)
+        if not advapi32.GetTokenInformation(token, token_user, buffer, size, ctypes.byref(size)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        sid = ctypes.cast(buffer, ctypes.POINTER(ctypes.c_void_p))[0]  # TOKEN_USER.User.Sid
+        text = wintypes.LPWSTR()
+        if not advapi32.ConvertSidToStringSidW(sid, ctypes.byref(text)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        try:
+            return str(text.value)
+        finally:
+            kernel32.LocalFree(text)
+    finally:
+        kernel32.CloseHandle(token)
+
+
+REMOVE_ATTEMPTS = 5
+LOCK_ATTEMPTS = 10
+ERROR_SHARING_VIOLATION = 32  # the file is open in another process
+
+
+def _writable(func: Callable[[str], object], name: str, exc: BaseException) -> None:
+    """rmtree on Windows: git makes pack files read-only, which cannot be deleted so."""
+    if not isinstance(exc, PermissionError) or func not in (os.unlink, os.rmdir):
+        raise exc
+    os.chmod(name, stat.S_IWRITE)
+    func(name)
+
+
+def remove_tree(path: Path, *, wait: float = 1.0) -> None:
+    """Delete a cache, retrying while another process (an antivirus scan, say) still
+    holds a file open (design §8.10)."""
+    for attempt in range(REMOVE_ATTEMPTS):
+        try:
+            shutil.rmtree(path, onexc=_writable)
+            return
+        except FileNotFoundError:
+            return
+        except OSError as exc:
+            if attempt == REMOVE_ATTEMPTS - 1:
+                raise GitError(
+                    ErrorCode.INTERNAL_ERROR, f"cannot delete the cache {path.name}: {exc}"
+                ) from exc
+            time.sleep(wait)
+
+
+class Scratch:
+    """Windows: this worker's directory for run directories, under the cache directory
+    (design §8.10). Beside it, ``<name>.lock`` is created first and stays open while
+    the worker runs: Windows will not delete an open file. A starting worker removes
+    the directories whose lock is gone or can be deleted, which a crash or a kill left
+    behind with keys in them, and that nothing else would ever remove."""
+
+    def __init__(self, base: Path) -> None:
+        base.mkdir(parents=True, exist_ok=True)
+        # Each lock is checked as its directory is found: a lock is made before its
+        # directory, so a worker starting meanwhile is seen as live.
+        for old in base.glob("worker-*"):
+            if old.is_dir() and not _held(base / f"{old.name}.lock"):
+                try:
+                    shutil.rmtree(old, onexc=_writable)
+                except FileNotFoundError:
+                    pass  # another worker starting at the same time removed it
+                except OSError as exc:
+                    log.warning("cannot remove leftover run files in %s: %s", old, exc)
+        for lock in base.glob("worker-*.lock"):  # locks whose directory is gone
+            if not lock.with_suffix("").exists():
+                _held(lock)
+        for _ in range(LOCK_ATTEMPTS):
+            name = f"worker-{os.urandom(6).hex()}"
+            self._lock_path = base / f"{name}.lock"
+            try:
+                self._lock: int | None = os.open(
+                    self._lock_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL
+                )
+                break
+            except FileExistsError:
+                continue
+        else:
+            raise FileExistsError(f"no free lock name in {base}")
+        self.path = base / name
+        try:
+            self.path.mkdir()
+        except OSError:
+            os.close(self._lock)
+            self._lock = None
+            with contextlib.suppress(OSError):
+                self._lock_path.unlink()
+            raise
+
+    def close(self) -> None:
+        """Remove the directory, then the lock: should the directory stay behind, the
+        next worker finds it without a lock and removes it."""
+        if self._lock is None:
+            return
+        try:
+            shutil.rmtree(self.path, onexc=_writable)
+        except OSError as exc:
+            if self.path.exists():
+                log.warning("cannot remove run files in %s: %s", self.path, exc)
+        os.close(self._lock)
+        self._lock = None
+        with contextlib.suppress(OSError):
+            self._lock_path.unlink()
+
+
+def _held(lock: Path) -> bool:
+    """Whether a live worker holds this lock open; removes it if not."""
+    for _ in range(2):
+        try:
+            lock.unlink()
+            return False
+        except FileNotFoundError:
+            return False
+        except PermissionError as exc:
+            if getattr(exc, "winerror", None) == ERROR_SHARING_VIOLATION:
+                return True
+            with contextlib.suppress(OSError):  # read-only, as restored from a backup
+                os.chmod(lock, stat.S_IWRITE)
+    log.warning("cannot remove the stale lock %s", lock)
+    return True

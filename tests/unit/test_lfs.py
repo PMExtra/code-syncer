@@ -9,6 +9,7 @@ from pathlib import Path
 
 import pytest
 
+import code_syncer.worker.git as git_module
 from code_syncer.worker.git import (
     Canceled,
     Control,
@@ -72,15 +73,32 @@ def test_lfs_failed_objects_req_exe_05() -> None:
 
 
 def test_git_version_check_req_exe_05(monkeypatch: pytest.MonkeyPatch) -> None:
-    def version(text: str) -> str | None:
+    def version(text: str, windows: bool = False) -> str | None:
         done = subprocess.CompletedProcess([], 0, stdout=text)
         monkeypatch.setattr(subprocess, "run", lambda *a, **k: done)
-        return git_version_problem()
+        return git_version_problem(windows)
 
     assert version("git version 2.47.3\n") is None
     assert version("git version 2.32.0.windows.1\n") is None
     assert "2.32 or later" in (version("git version 2.30.2\n") or "")
     assert "cannot read" in (version("nonsense\n") or "")
+
+
+def test_windows_needs_git_for_windows_2_45_with_its_ssh_req_nfr_01_adr_0025(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Windows caches use reftable (2.45) and Git's own ssh and sh (ADR-0025)."""
+    done = subprocess.CompletedProcess([], 0, stdout="git version 2.44.0.windows.1\n")
+    monkeypatch.setattr(subprocess, "run", lambda *a, **k: done)
+    assert "2.45 or later" in (git_version_problem(windows=True) or "")
+    done.stdout = "git version 2.45.2.windows.1\n"
+    present = {("usr", "bin", "ssh.exe"), ("usr", "bin", "sh.exe")}
+    monkeypatch.setattr(
+        git_module, "windows_tool", lambda *parts: Path("x") if parts in present else None
+    )
+    assert git_version_problem(windows=True) is None
+    present.discard(("usr", "bin", "ssh.exe"))
+    assert "usr/bin/ssh.exe is missing" in (git_version_problem(windows=True) or "")
 
 
 def test_argument_batches() -> None:

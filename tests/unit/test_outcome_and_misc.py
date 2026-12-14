@@ -122,6 +122,17 @@ def test_classify_git_error_known_patterns() -> None:
         "certificate": (ErrorCode.TLS_ERROR, "certificate"),
         "fatal: unable to access 'https://h/x/': server certificate verification failed. "
         "CAfile: none CRLfile: none": (ErrorCode.TLS_ERROR, "certificate"),
+        # schannel on Windows (ADR-0025), as Git for Windows 2.56 prints them.
+        "fatal: unable to access 'https://h/x/': schannel: SEC_E_UNTRUSTED_ROOT (0x80090325) "
+        "- The certificate chain was issued by an authority that is not trusted.": (
+            ErrorCode.TLS_ERROR,
+            "schannel-certificate",
+        ),
+        "fatal: unable to access 'https://h/x/': schannel: CertGetNameString() failed to match "
+        "connection hostname (h) against server certificate names": (
+            ErrorCode.TLS_ERROR,
+            "schannel-certificate",
+        ),
         "fatal: unable to access 'https://h/x/': Failed to connect to h port 443 after 2 ms: "
         "Couldn't connect to server": (ErrorCode.NETWORK_ERROR, "connect-failed"),
         "fatal: the remote end hung up unexpectedly": (ErrorCode.NETWORK_ERROR, "hung-up"),

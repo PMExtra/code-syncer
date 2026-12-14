@@ -18,7 +18,7 @@ from code_syncer.core.redact import redact
 from code_syncer.worker.client import LeaseLost, ProtocolError, WorkerClient
 from code_syncer.worker.credential_task import run_credential_task
 from code_syncer.worker.executor import RunExecutor
-from code_syncer.worker.git import Control, GitSession
+from code_syncer.worker.git import IS_WINDOWS, Control, GitSession, Scratch
 from code_syncer.worker.probe import run_probe
 
 log = logging.getLogger(__name__)
@@ -89,6 +89,10 @@ class WorkerAgent:
     ) -> None:
         self.client = client
         self.cache_root = cache_root
+        # Windows: run directories under the worker's own directory, whose path the
+        # installer keeps free of spaces, not under the user's temp dir (design §8.10).
+        self._scratch = Scratch(cache_root / "tmp") if IS_WINDOWS else None
+        self.scratch = self._scratch.path if self._scratch is not None else None
         self.max_concurrency = max_concurrency
         self.max_probes = max_probes  # concurrent polling probes, apart from runs
         self.max_credential_tasks = max_credential_tasks  # inspections, connection tests
@@ -129,7 +133,7 @@ class WorkerAgent:
     def credential_task(self, spec: CredentialTaskSpec) -> None:
         """One check, reported once: someone is waiting for it, briefly (design §11.1)."""
         with self._stoppable(threading.Event()) as cancel:
-            report = run_credential_task(spec, cancel)
+            report = run_credential_task(spec, cancel, self.scratch)
         if report.error_code is ErrorCode.CANCELED:
             # Stopped half-way: there is no result, and the task's lease ends it (§9.3).
             log.warning("worker stopping: credential task %s dropped", spec.task_id)
@@ -144,7 +148,7 @@ class WorkerAgent:
     def probe(self, spec: ProbeSpec) -> None:
         """One probe, reported once: a lost report is retried an interval later."""
         with self._stoppable(threading.Event()) as cancel:
-            report = run_probe(spec, cancel)
+            report = run_probe(spec, cancel, self.scratch)
         if report.error_code is ErrorCode.CANCELED:
             # Stopped half-way: nothing to report, the next interval probes again (§9.3).
             log.warning("worker stopping: probe of job %s dropped", spec.job_id)
@@ -157,6 +161,17 @@ class WorkerAgent:
             log.warning("probe report for job %s failed: %s", spec.job_id, exc)
 
     def run_forever(self, stop: threading.Event) -> None:
+        try:
+            self._run_forever(stop)
+        finally:
+            # Once the pools have finished every run, also after Ctrl+C. Should a second
+            # Ctrl+C cut that wait short, the next worker to start removes what is left.
+            with self._lock:
+                idle = self._active == self._probing == self._checking == 0
+            if self._scratch is not None and idle:
+                self._scratch.close()
+
+    def _run_forever(self, stop: threading.Event) -> None:
         last_heartbeat = 0.0
         with (
             ThreadPoolExecutor(self.max_concurrency, thread_name_prefix="run") as pool,
@@ -319,7 +334,7 @@ class WorkerAgent:
         self, spec: RunSpec, control: Control, run_log: _RunLog, secrets: list[str]
     ) -> RunResultReport:
         try:
-            git = GitSession(control, run_log.write, secrets)
+            git = GitSession(control, run_log.write, secrets, self.scratch)
         except OSError as exc:
             log.exception("cannot prepare scratch space for run %s", spec.run_id)
             return RunResultReport(

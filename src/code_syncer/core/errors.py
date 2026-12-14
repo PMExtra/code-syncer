@@ -90,6 +90,13 @@ _PATTERNS: tuple[tuple[str, ErrorCode, re.Pattern[str]], ...] = tuple(
             ErrorCode.TLS_ERROR,
             r"ssl certificate problem|server certificate verification failed",
         ),
+        # Windows (schannel, design §8.10): only the identifiers, as observed with Git
+        # for Windows 2.56; the descriptions after them are in the system's language.
+        (
+            "schannel-certificate",
+            ErrorCode.TLS_ERROR,
+            r"schannel:.*\bsec_e_untrusted_root\b|schannel: certgetnamestring\(\) failed to match",
+        ),
         (
             "connect-failed",
             ErrorCode.NETWORK_ERROR,

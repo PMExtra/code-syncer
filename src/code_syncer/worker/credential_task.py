@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import threading
 import time
+from pathlib import Path
 
 from code_syncer.core.errors import ErrorCode
 from code_syncer.core.protocol import CredentialTaskReport, CredentialTaskSpec
@@ -18,7 +19,9 @@ STOPPED = "the check was stopped"
 
 
 def run_credential_task(
-    spec: CredentialTaskSpec, cancel: threading.Event | None = None
+    spec: CredentialTaskSpec,
+    cancel: threading.Event | None = None,
+    scratch: Path | None = None,
 ) -> CredentialTaskReport:
     """Never raises: whatever happens becomes the report. ``cancel`` ends the task's git
     early (a stopping worker); a platform API request in flight runs to its timeout."""
@@ -36,7 +39,7 @@ def run_credential_task(
                 return report  # a rejected token cannot list a repository either
             # Otherwise, e.g. 403 for a read_repository-only token, git may still work.
         if spec.remote is not None:
-            _list(spec, report, Control(deadline, cancel))
+            _list(spec, report, Control(deadline, cancel), scratch)
     except Exception as exc:
         log.exception("credential task %s failed unexpectedly", spec.task_id)
         report.error_code = ErrorCode.INTERNAL_ERROR
@@ -64,12 +67,18 @@ def _inspect(spec: CredentialTaskSpec, report: CredentialTaskReport, deadline: f
         report.error_message = "the token is revoked or inactive"
 
 
-def _list(spec: CredentialTaskSpec, report: CredentialTaskReport, control: Control) -> None:
+def _list(
+    spec: CredentialTaskSpec,
+    report: CredentialTaskReport,
+    control: Control,
+    scratch: Path | None,
+) -> None:
     assert spec.remote is not None  # noqa: S101
     git = GitSession(
         control,
         lambda line: log.debug("credential task %s: %s", spec.task_id, line),
         [spec.credential.secret],
+        scratch,
     )
     try:
         git.run(["ls-remote", spec.remote.url], cwd=git.root, remote=spec.remote, quiet=True)

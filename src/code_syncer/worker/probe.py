@@ -8,6 +8,7 @@ from __future__ import annotations
 import logging
 import threading
 import time
+from pathlib import Path
 
 from code_syncer.core.errors import ErrorCode
 from code_syncer.core.protocol import ProbeReport, ProbeSpec
@@ -19,7 +20,9 @@ log = logging.getLogger(__name__)
 PROBE_TIME_SHARE = 0.75
 
 
-def run_probe(spec: ProbeSpec, cancel: threading.Event | None = None) -> ProbeReport:
+def run_probe(
+    spec: ProbeSpec, cancel: threading.Event | None = None, scratch: Path | None = None
+) -> ProbeReport:
     """``cancel`` ends the probe's git early (a stopping worker)."""
     secret = spec.source.credential.secret
     control = Control(
@@ -28,7 +31,7 @@ def run_probe(spec: ProbeSpec, cancel: threading.Event | None = None) -> ProbeRe
     report = ProbeReport(lease_token=spec.lease_token, revision=spec.revision)
     try:
         git = GitSession(
-            control, lambda line: log.debug("probe %s: %s", spec.job_id, line), [secret]
+            control, lambda line: log.debug("probe %s: %s", spec.job_id, line), [secret], scratch
         )
     except OSError as exc:
         report.error_code = ErrorCode.INTERNAL_ERROR
