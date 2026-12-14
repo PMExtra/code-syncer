@@ -1,0 +1,88 @@
+# ADR-0025 Windows 上的 Git 运行环境
+
+- 状态：提议（w2 实测后定稿）
+- 日期：2026-12-14
+
+## 背景
+
+Windows 是目标平台（`REQ-NFR-01`）。Worker 调用 Git 的方式（技术设计第 8.7、
+8.9 节）按 Linux 设计：只透传少量环境变量，`GIT_CONFIG_NOSYSTEM` 隔离宿主配置，
+askpass 是 `#!/bin/sh` 脚本，SSH 命令行使用 `/dev/null` 并按 POSIX 规则转义，
+私钥以 `0600` 写入系统临时目录。在 Windows 11 与 Git for Windows 2.56 上实测：
+
+- 环境变量中没有 `SYSTEMROOT` 时，Git 无法建立任何网络连接。
+- 设置 `GIT_CONFIG_NOSYSTEM` 后，Git for Windows 安装时选择的 TLS 后端失效；
+  不指定后端时，对自定义 CA 的吊销检查是严格的，自签 CA 报 "revocation status
+  is unknown"。显式指定 `http.sslBackend=schannel` 时，`http.sslCAInfo` 默认被
+  忽略，需要 `http.schannelUseSSLCAInfo=true`。
+- askpass 的 sh 脚本可以使用（Git for Windows 自带 `sh`，`PATH` 中只有
+  `Git\cmd` 时也可以），口令含 `% $ ' "` 时无误。
+- 文本模式写出的私钥换行为 `\r\n`，ssh 报 "invalid format"。
+- `0600` 创建的私钥，Git 自带的 ssh 可以使用；Windows 自带的 OpenSSH 按访问
+  控制列表判断，报 "Bad permissions"。
+- 系统临时目录含 `\`，常含空格，ssh 的路径展开与切分规则使 SSH 运行一律失败。
+
+## 决策
+
+- **TLS 由 code-syncer 自己管理**：不读取宿主机的任何 Git 配置（保持
+  `GIT_CONFIG_NOSYSTEM` 与空的全局配置）。Windows 上每次调用都设置
+  `http.sslBackend=schannel` 与 `http.schannelCheckRevoke=best-effort`；Git
+  服务器配置了 CA 时再设置 `http.schannelUseSSLCAInfo=true` 与 `http.sslCAInfo`。
+  Linux 不变（OpenSSL，系统 CA 或服务器配置的 CA）。
+- **环境变量白名单**：Windows 上在现有白名单之外透传 `SYSTEMROOT`、`WINDIR`、
+  `COMSPEC` 与 `PATHEXT`；`TEMP` 与 `TMP` 指向本次运行的临时目录，`HOME` 与
+  `USERPROFILE` 指向运行内的隔离主目录，不透传 `APPDATA`、`LOCALAPPDATA` 等
+  用户目录。每一项是否必需、是否足够由 w2 实测确定。
+- **askpass 沿用 sh 脚本**：不改用凭据助手。脚本与 Linux 相同，由 Git for
+  Windows 自带的 `sh` 执行。
+- **只用 Git for Windows 自带的 ssh**：`GIT_SSH_COMMAND` 使用 Git 安装目录下
+  `usr\bin\ssh.exe` 的绝对路径（安装目录由 `git --exec-path` 推出，路径通常
+  含空格，与其他参数一样按 shell 规则转义），不使用 Windows 自带的 OpenSSH，也不依赖
+  `PATH` 中先找到哪一个。`-F /dev/null` 与 `GlobalKnownHostsFile=/dev/null`
+  保持不变（Git 自带的 ssh 理解 `/dev/null`）。
+- **写给 Git 与 ssh 的文件一律以 LF 写出**：私钥、`known_hosts`、CA 文件与
+  askpass 脚本都以字节写出，不经文本模式的换行转换。
+- **运行临时目录由 Worker 管理**：Windows 上不使用系统临时目录，而在 Worker
+  自己的目录下创建（独立 Worker 在缓存目录下，一体化在数据目录下），路径以
+  `/` 分隔传给 ssh。路径仍不能含空白、`%`、`$` 与引号，否则 SSH 运行以
+  `INTERNAL_ERROR` 失败并说明原因；安装程序的默认目录满足这一要求。
+- **私钥文件的访问控制**：Windows 上写出私钥时，把访问控制列表设为只允许
+  Worker 的运行账户读写，不继承上级目录的权限，作为保护手段；Git 自带的 ssh
+  不依赖它判断能否使用私钥。
+- **错误分类**：schannel 的报错（`SEC_E_*`、`CRYPT_E_*` 及其说明文字）按
+  实际出现的报错补入 `TLS_ERROR` 等模式（`ADR-0018`）。报错可能是系统语言的
+  文字，只按错误码匹配。
+- **最低版本**：Git for Windows ≥ 2.32（与 Linux 的 git 要求相同；
+  `best-effort` 自 2.27 起可用），并须包含 git-lfs（安装时的默认组件）。
+
+## 放弃的方案
+
+- **跟随宿主机 Git 的 TLS 设置**（安装时选择的后端，或系统与全局配置中与 TLS
+  相关的一组键）：满足"宿主 git 能访问的，code-syncer 也能访问"，但要处理
+  按地址区分的设置、服务账户的全局配置与交互账户不同、宿主关闭证书校验等
+  边缘情况，与第 8.7 节"不读取宿主配置"的加固冲突。首版不做。
+- **固定 OpenSSL**：与 Linux 实现相同、报错一致，w0 已验证可用；但只信任随
+  Git 安装的 CA 包，不信任经组策略下发到 Windows 证书库的企业根证书与 TLS
+  检查代理，企业内网中宿主 git 能访问的远程要逐个登记 CA，违背上面的原则。
+  Worker 访问平台 API 用的 Python `ssl` 在 Windows 上读取系统证书库，固定
+  OpenSSL 还会出现"API 检测通过、Git 同步证书错误"的分裂。
+- **不指定后端**：行为随 Git for Windows 的版本与编译方式变化，且吊销检查严格，
+  离线的内部区域无法访问吊销列表。
+- **`schannelCheckRevoke=false`**：完全不检查吊销；`best-effort` 在吊销服务器
+  可达时仍会检查。
+- **凭据助手代替 askpass**：需要额外的程序或配置，askpass 已实测可用。
+- **Windows 自带的 OpenSSH**：要求私钥的访问控制列表精确无误，Worker 运行账户
+  不同（交互账户、服务虚拟账户）时容易出错；Git 自带的 ssh 随 Git 安装，版本与
+  Git 一起更新。
+
+## 影响
+
+- schannel 开启 `schannelUseSSLCAInfo` 后只信任 Git 服务器配置的 CA，不再
+  使用 Windows 证书库；配置 CA 的服务器 MUST 提供完整的信任链。
+- `best-effort` 在吊销服务器不可达时放行，比严格检查弱；与 Linux（OpenSSL
+  后端不检查吊销）相比更严格。
+- Windows Server 2019 与 Windows 10 的 schannel 不支持 TLS 1.3，只接受
+  TLS 1.3 的服务器在这些系统上无法访问。
+- 没有接入 Windows Update 的主机不会按需下载根证书，个别公共 CA 可能不被
+  信任；为该服务器配置 CA 可以解决。
+- 数据目录或缓存目录的路径含空白等字符时，SSH 运行失败；HTTPS 不受影响。

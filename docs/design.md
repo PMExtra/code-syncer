@@ -587,8 +587,8 @@ sequenceDiagram
   （如对象存储）按 git-lfs 的默认行为访问；这些地址要求认证时，git-lfs 会经
   `GIT_ASKPASS` 取得该远程仓库的凭据，因此 LFS 服务器能把凭据引向它指定的地址。
   只有该服务器本身能这样做，而它已持有这些凭据，作为已知限制接受。
-- **取消**：Git 进程在独立的进程组中运行，取消或超时时结束整个进程组，包括
-  git-lfs、`git-remote-https` 与 ssh 等子进程。
+- **取消**：Git 进程在独立的进程组中运行（Windows 上为 Job Object，第 8.10 节），
+  取消或超时时结束整个进程组，包括 git-lfs、`git-remote-https` 与 ssh 等子进程。
 - **不读取仓库内配置**：缓存仓库没有工作区，`HEAD` 指向从不创建的
   `refs/heads/*` 分支，源仓库中的 `.lfsconfig` 不会被读取。
 - LFS 对象保存在缓存仓库的 `lfs/objects` 中，随缓存一起可删除重建。
@@ -619,6 +619,7 @@ sequenceDiagram
   SSH `ConnectTimeout` 与 `ServerAliveInterval`，并由 Worker 强制执行运行总超时。
 - 代理相关环境变量保持进程默认行为，暂不做特殊处理（见第 16.2 节）。
   它们只用于访问 Git 服务器：Worker 连接本机上的 Server 时不使用代理。
+- Windows 上的差异（TLS 后端、环境变量、临时目录、ssh）见第 8.10 节。
 
 ### 8.8 错误码
 
@@ -710,6 +711,43 @@ Server 记下下发的每个凭据的版本（`Run.credential_versions`、
 - **平台 API**：`ssh_key` 凭据不能开启 API 集成（`422`），测试连接只执行
   `ls-remote`（第 11.1 节），因此测试时必须给出 `repo_path`。
 
+### 8.10 Windows 上的 Git 运行
+
+（`REQ-NFR-01`、`ADR-0025`、`ADR-0026`；标注"待验证"的由 w2、w3 实测确定）
+
+- **TLS**：不读取宿主机的 Git 配置（同第 8.7 节）。每次调用设置
+  `http.sslBackend=schannel` 与 `http.schannelCheckRevoke=best-effort`，信任
+  Windows 证书库；Git 服务器配置了 CA 时再设置 `http.schannelUseSSLCAInfo=true`
+  与 `http.sslCAInfo`，此时只信任该 CA。
+- **环境变量**：在第 8.7 节的白名单之外透传 `SYSTEMROOT`（没有它 Git 无法联网）、
+  `WINDIR`、`COMSPEC`、`PATHEXT`；`TEMP`、`TMP` 指向运行的临时目录，`HOME`、
+  `USERPROFILE` 指向运行内的隔离主目录（待验证）。
+- **askpass**：与 Linux 相同的 sh 脚本，由 Git for Windows 自带的 `sh` 执行。
+- **ssh**：`GIT_SSH_COMMAND` 使用 Git 安装目录下 `usr\bin\ssh.exe` 的绝对路径
+  （由 `git --exec-path` 推出安装目录），与其他参数一样按 shell 规则转义（路径
+  通常含空格），不使用 Windows 自带的 OpenSSH；第 8.9 节的选项不变。
+- **文件**：私钥、`known_hosts`、CA 与 askpass 脚本以字节写出，换行为 `\n`。
+  私钥的访问控制列表只允许 Worker 的运行账户读写，不继承上级目录。
+- **临时目录**：在 Worker 自己的目录下（独立 Worker 在缓存目录，一体化在数据
+  目录），以 `/` 分隔的路径传给 ssh；第 8.9 节对空白、`%`、`$`、引号的限制
+  不变，`\` 不再出现。
+- **结束 Git**：Git 放入设置了 `KILL_ON_JOB_CLOSE` 的 Job Object：以
+  `CREATE_SUSPENDED` 启动、放入后再恢复运行，或经 `CreateProcess` 以
+  `PROC_THREAD_ATTRIBUTE_JOB_LIST` 在创建时放入（w3 选定）。取消、超时与停止时
+  以非零退出码结束整个 Job（待验证）。Git 以 `CREATE_NO_WINDOW` 启动，Worker
+  所在控制台的 Ctrl+C 与 Ctrl+Break 不送达 Git（待验证）。
+- **中断的判定**：Worker 因取消或停止而结束的 Git 一律按中断处理，不看返回码；
+  因超时而结束的记为 `TIMEOUT`；取消或停止与超时同时成立时按取消或停止处理
+  （与 Linux 相同）；取消或停止期间以非零返回码自行退出的 Git 同样按中断处理；
+  以零退出的 Git 保留其结果（第 9.3 节）。
+- **停止信号**：`server`、`worker` 与 `all-in-one` 都把 Ctrl+Break（`SIGBREAK`）
+  按 SIGTERM 处理，即与 Ctrl+C 相同（第 18.4 节）：`cli.main` 为三者都注册
+  `SIGBREAK` 的处理函数。否则独立 Worker 直接被结束，不上报被中断的运行
+  （由租约过期回收）；`server`（以及一体化在停止期间再次收到信号时）由 uvicorn
+  停止后恢复原处理函数并再次触发该信号，进程以非零状态退出。
+- **错误分类**：schannel 的报错（`SEC_E_*`、`CRYPT_E_*`）按错误码补入
+  `TLS_ERROR` 等模式，说明文字可能是系统语言，不参与匹配（第 8.8 节）。
+
 ## 9. 调度与队列
 
 （`ADR-0006`）
@@ -785,9 +823,11 @@ stateDiagram-v2
   重试有时间上限（5 分钟），被取消的运行同样重试到上限；之后 Worker 不再续租，
   由租约过期结束该运行，避免 Server 一直拒收结果时运行永远停在 `running`。
   续租连续失败超过一个租约时长时，Worker 视为租约已失效并放弃该运行。
-- Worker 停止时（服务停止、Ctrl+C）不等待执行中的运行：结束它们的 Git 进程组并
+- Worker 停止时（服务停止、Ctrl+C；Windows 上还有 Ctrl+Break，服务由包装程序
+  以 Ctrl+C 通知，第 18.4 节）不等待执行中的运行：结束它们的 Git 进程组并
   上报结果（Git 进程在停止或取消期间被别处的信号终止时同样按中断处理，不按
-  Git 失败归类；自行退出的 Git 保留其结果），已推送的 ref 保留其结果，其余项与运行记为可重试的 `LEASE_EXPIRED`
+  Git 失败归类；自行退出的 Git 保留其结果；取消或停止与运行超时同时成立时按
+  取消或停止处理；Windows 上的判定见第 8.10 节），已推送的 ref 保留其结果，其余项与运行记为可重试的 `LEASE_EXPIRED`
   （"worker stopped during the run"），Server 按重试策略处理；已请求取消的运行
   则结束为 `canceled`，不重试。停止后结果上报（包括停止前已在重试的上报）最多
   再重试 10 秒，进行中的单次请求最长等到其超时（30 秒）；仍不成功时由租约过期
@@ -1605,14 +1645,14 @@ Server 的网络相关配置（配置方式见第 17 节）：
 
 | 部分 | 选型 |
 | --- | --- |
-| 语言 | Python ≥ 3.15，`uv` 管理依赖；离线安装包自带 Python 运行时，不依赖主机上的 Python |
+| 语言 | Python ≥ 3.15，`uv` 管理依赖；Linux 离线安装包自带 Python 运行时，Windows 使用主机上的 Python（第 18.4 节） |
 | Web 框架 | FastAPI + Pydantic |
 | 持久化 | SQLAlchemy 2 + Alembic；默认 SQLite（WAL 模式），支持 PostgreSQL |
-| Git | 系统 `git` CLI ≥ 2.32（LFS 扫描使用 `rev-list --filter=object:type`；Worker 启动时检查，不满足时拒绝启动）与 `git-lfs`（Worker 主机） |
+| Git | 系统 `git` CLI ≥ 2.32（LFS 扫描使用 `rev-list --filter=object:type`；Worker 启动时检查，不满足时拒绝启动）与 `git-lfs`（Worker 主机；Windows 上为 Git for Windows，含 git-lfs） |
 | 部署配置 | pydantic-settings（YAML 文件与环境变量，见第 17 节） |
 | 前端 | Vue 3 + TypeScript + Vite，构建为静态 SPA，由 Server 托管 |
 | 质量门禁 | `ruff format`、`ruff check`、`mypy --strict`、`pytest`、`markdownlint`；前端 `vue-tsc`、ESLint、Vitest |
-| 交付 | 容器镜像；离线安装包（Python 运行时、依赖、前端静态资源、git-lfs），见第 18 节 |
+| 交付 | 容器镜像；Linux 离线安装包（Python 运行时、依赖、前端静态资源、git-lfs）；Windows 离线安装包（依赖的 wheel、安装脚本、服务包装程序），见第 18 节 |
 
 ```text
 src/code_syncer/
@@ -1774,9 +1814,9 @@ docs/        需求、设计、ADR
 
 ## 18. 交付与安装
 
-（`REQ-NFR-01`、`ADR-0024`）
+（`REQ-NFR-01`、`ADR-0024`、`ADR-0027`）
 
-### 18.1 离线安装包
+### 18.1 离线安装包（Linux）
 
 每个架构（`x86_64`、`aarch64`）一个 `code-syncer-<版本>-linux-<架构>.tar.gz`，
 附 `SHA256SUMS`。解压后的目录：
@@ -1852,3 +1892,53 @@ docs/        需求、设计、ADR
   角色与降级保护、文件权限，以 `code-syncer` 用户启动一体化服务，检查
   `/healthz`、初始管理员登录、内置 Worker 上线、`git lfs version`，以及 SIGTERM
   后正常退出。
+
+### 18.4 Windows 离线安装包
+
+（`ADR-0027`、`ADR-0026`；w6 实测后定稿）
+
+`code-syncer-<版本>-windows-x86_64.zip`，附 `SHA256SUMS`，只有 x86_64，在
+Linux 的构建环境中与 Linux 安装包一同构建（版本与哈希同样固定在
+`packaging/versions.env`）：
+
+| 路径 | 内容 |
+| --- | --- |
+| `wheels/` | `code_syncer` 与全部依赖的 wheel（适用于 CPython 3.15 `win_amd64`，含 `abi3` 与纯 Python），按 `uv.lock` 导出的带哈希依赖清单 |
+| `bin/code-syncer.cmd` | 控制台入口：以 `-I` 运行版本目录中虚拟环境的 Python 的 `code_syncer` 模块（Ctrl+C 后 cmd 是否询问"终止批处理"由 w6 检查，必要时换用其他启动方式） |
+| `bin/shawl.exe` | 服务包装程序 Shawl |
+| `config.example.yaml` | 示例配置 |
+| `install.ps1` | 安装脚本 |
+| `licenses/` | Shawl 的许可证；Python 依赖的许可证在各自的 `dist-info` 中 |
+
+- 主机要求：Windows 10 及以上或 Windows Server 2019 及以上，x86_64；Python 3.15
+  x86_64（CPython 标准构建，为所有用户安装，不在用户目录下；安装途径在 w6
+  确认）；运行 Worker（含一体化）时需要 Git for Windows ≥ 2.32 x86_64，含
+  git-lfs：`worker` 角色与 `-Service worker|all-in-one` 时缺少即拒绝，`server`
+  角色只提示。
+- `install.ps1`（管理员运行，兼容 Windows PowerShell 5.1，可重复执行）：
+  - 检查系统版本与架构、Python 与 Git，不符合时拒绝安装，指出缺少什么、要求的
+    版本与获取方式；
+  - 在 `C:\Program Files\code-syncer\releases\<版本>` 用主机上的 Python 创建
+    虚拟环境，从 `wheels/` 离线安装（`--no-index`、校验哈希），`current` 是
+    指向它的目录联接；入口以隔离模式（`-I`）运行该虚拟环境中的 Python；
+  - 主机角色、降级保护、示例配置与主密钥的处理与 `install.sh` 相同，配置与数据
+    在 `C:\ProgramData\code-syncer`（`config.yaml`、`master_key`、`data\`、
+    `cache\`、`role`）；
+  - 设置 `C:\ProgramData\code-syncer` 的访问控制列表：不继承上级目录，
+    `SYSTEM` 与 `Administrators` 完全控制；注册服务时加入服务账户的授权（对配置
+    只读、对 `data\` 与 `cache\` 可写、可读 `master_key`），之后再次运行时保持；
+  - `-Service <server|worker|all-in-one>` 可选：用 Shawl 注册名为 `code-syncer`
+    的服务，以虚拟服务账户 `NT SERVICE\code-syncer` 运行，启动类型为手动、
+    不启动；异常退出后重启。Shawl 直接启动虚拟环境中的 `python.exe -I -m
+    code_syncer`，不经过 `.cmd`。虚拟环境的 `python.exe` 会再启动真正的解释器，
+    w6 验证 Ctrl+C 与超时后的强制结束都能到达解释器及其 Git。
+- 服务停止时 Shawl 向服务进程发送 Ctrl+C，Worker 与一体化等待至多 90 秒、
+  Server 30 秒后强制结束；之后的行为与 Linux 的 SIGTERM 相同（第 9.3 节）。
+  系统关机给服务的时间可能不足以上报被中断的运行，由租约过期回收。
+- 不注册服务时，以管理员身份在控制台运行；Ctrl+C 与 Ctrl+Break 都按停止处理。
+- 升级：运行新版本的 `install.ps1` 后重启服务；不支持降级，旧版本目录不自动删除。
+  主机上的 Python 被卸载或换成其他次版本时，重新运行安装脚本。
+- 验证：在断网的 Windows Sandbox 中，缺少 Python 或 Git 时拒绝安装；安装后检查
+  重复安装、降级保护与访问控制列表，注册并启动服务，检查 `/healthz`、初始
+  管理员登录、内置 Worker 上线，以及停止服务时被中断的运行正确上报。最低支持
+  版本在验收时另行测试。
