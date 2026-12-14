@@ -510,8 +510,10 @@ Code Syncer 是一个**自托管的 Git 同步中继平台**：
 
 - 平台由 **Server**（Web、API、调度）与一个或多个 **Worker** 组成。
 - MUST 支持一体化部署：Server 与 Worker 运行在同一台中继机上。
-- 目标平台为 Linux x86_64 与 arm64；提供容器镜像与离线安装包。
-  内部区域通常无法访问互联网，MUST 支持完全离线安装。
+- 目标平台为 Linux x86_64 与 arm64，以及 Windows；Linux 上提供容器镜像与
+  离线安装包。内部区域通常无法访问互联网，MUST 支持完全离线安装。
+- Windows 上 MUST 完整支持 Server、Worker 与一体化部署，功能与 Linux 一致，
+  而不只是 Worker。确实难以兼容的功能逐项评估，结论记录为 ADR。
 
 ### REQ-NFR-02 可靠性
 
