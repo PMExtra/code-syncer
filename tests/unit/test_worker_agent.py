@@ -425,3 +425,14 @@ def test_stopping_the_worker_ends_probes_and_credential_tasks_req_nfr_02(tmp_pat
         assert reported == []
         for connection in held:
             connection.close()
+
+
+def test_a_slot_is_given_back_once_req_nfr_02(tmp_path: Path) -> None:
+    """Ctrl+C can interrupt ``submit`` after the work was queued: the failed submit and
+    the queued work both give the slot back, and the count must drop only once."""
+    agent = WorkerAgent(object(), tmp_path)  # type: ignore[arg-type]
+    agent._active = 1
+    slot = agent_module._Slot(agent, "_active")
+    slot.release()
+    slot.release()
+    assert agent._active == 0

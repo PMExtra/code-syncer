@@ -5,10 +5,11 @@ from __future__ import annotations
 import logging
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
+from typing import Any
 
 import httpx
 
@@ -74,6 +75,29 @@ def _interrupted(report: RunResultReport) -> RunResultReport:
             "ref_results": results,
         }
     )
+
+
+def _describe(item: object) -> str:
+    if isinstance(item, RunSpec):
+        return f"run {item.run_id}"
+    if isinstance(item, ProbeSpec):
+        return f"probe of job {item.job_id}"
+    if isinstance(item, CredentialTaskSpec):
+        return f"credential task {item.task_id}"
+    return type(item).__name__
+
+
+class _Slot:
+    """One unit of a worker's capacity counter, released exactly once."""
+
+    def __init__(self, agent: WorkerAgent, counter: str) -> None:
+        self._agent, self._counter, self._held = agent, counter, True
+
+    def release(self) -> None:
+        with self._agent._lock:
+            if self._held:
+                self._held = False
+                setattr(self._agent, self._counter, getattr(self._agent, self._counter) - 1)
 
 
 class WorkerAgent:
@@ -195,32 +219,11 @@ class WorkerAgent:
                                 max(free, 0), max(free_probes, 0), max(free_checks, 0)
                             )
                             for spec in work.runs:
-                                with self._lock:
-                                    self._active += 1
-                                try:
-                                    pool.submit(self._execute_counted, spec)
-                                except BaseException:
-                                    with self._lock:  # never ran: give its slot back
-                                        self._active -= 1
-                                    raise
+                                self._submit(pool, "_active", self.execute, spec)
                             for probe in work.probes:
-                                with self._lock:
-                                    self._probing += 1
-                                try:
-                                    probes.submit(self._probe_counted, probe)
-                                except BaseException:
-                                    with self._lock:
-                                        self._probing -= 1
-                                    raise
+                                self._submit(probes, "_probing", self.probe, probe)
                             for task in work.credential_tasks:
-                                with self._lock:
-                                    self._checking += 1
-                                try:
-                                    checks.submit(self._credential_task_counted, task)
-                                except BaseException:
-                                    with self._lock:
-                                        self._checking -= 1
-                                    raise
+                                self._submit(checks, "_checking", self.credential_task, task)
                     except (httpx.HTTPError, LeaseLost, ProtocolError) as exc:
                         log.warning("server unreachable: %s", exc)
                     except Exception:
@@ -254,32 +257,28 @@ class WorkerAgent:
             with self._lock:
                 self._cancels.pop(id(cancel), None)
 
-    def _probe_counted(self, spec: ProbeSpec) -> None:
+    def _submit(
+        self, pool: ThreadPoolExecutor, counter: str, work: Callable[[Any], None], item: Any
+    ) -> None:
+        """Run ``item`` on ``pool`` holding one slot of ``counter`` until it is done."""
+        with self._lock:
+            setattr(self, counter, getattr(self, counter) + 1)
+        slot = _Slot(self, counter)
         try:
-            self.probe(spec)
-        except Exception:
-            log.exception("probe of job %s failed unexpectedly", spec.job_id)
-        finally:
-            with self._lock:
-                self._probing -= 1
+            pool.submit(self._counted, slot, work, item)
+        except BaseException:
+            # Never queued, or (Ctrl+C inside submit) queued already: either way the
+            # slot is given back once, by whichever of the two comes first.
+            slot.release()
+            raise
 
-    def _credential_task_counted(self, spec: CredentialTaskSpec) -> None:
+    def _counted(self, slot: _Slot, work: Callable[[Any], None], item: Any) -> None:
         try:
-            self.credential_task(spec)
+            work(item)
         except Exception:
-            log.exception("credential task %s failed unexpectedly", spec.task_id)
+            log.exception("%s failed unexpectedly", _describe(item))
         finally:
-            with self._lock:
-                self._checking -= 1
-
-    def _execute_counted(self, spec: RunSpec) -> None:
-        try:
-            self.execute(spec)
-        except Exception:
-            log.exception("run %s failed unexpectedly", spec.run_id)
-        finally:
-            with self._lock:
-                self._active -= 1
+            slot.release()
 
     def execute(self, spec: RunSpec) -> None:
         secrets = [e.credential.secret for e in spec.remotes]
