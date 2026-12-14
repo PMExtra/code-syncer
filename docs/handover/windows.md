@@ -2,7 +2,7 @@
 
 - 日期：2026-12-14
 - 读者：在 Windows 环境中接手适配工作的新会话。
-- 状态：w0 摸底已完成（结果见第 7、8 节）。Windows 适配验收后删除本文件。
+- 状态：w0 与 w2a 已合入 `main`；w1 进行中。Windows 适配验收后删除本文件。
 
 上一个会话在 macOS 上的容器里工作，它的会话记忆不会带到新环境，因此本文件
 同时记录了用户确认过的决定与工作流程。动手之前先读完本文件与 `AGENTS.md`。
@@ -11,16 +11,17 @@
 
 - M1–M3 已合入 `main` 并推送（`2763d1f`）。`ADR-0001` 至 `ADR-0024` 都已在
   `main` 上，结论不能修改，只能用新的 ADR 取代。
-- 分支按切片叠在 `main` 之上：`windows/s0-requirements`（只有文档：`REQ-NFR-01`
-  写明 Windows 是目标平台；新增本文件；
-  [发布前环境测试清单](../acceptance/pre-release.md)列出 Windows 上要测的内容）、
-  `windows/w0-survey`（w0 的结果，写入本文件第 7、8 节）、
-  `windows/w2a-unblock-tests`（第一个代码切片）。均未合入 `main`。
+- `main`（`266dd7d`）已包含 `REQ-NFR-01` 的 Windows 目标平台、本文件、
+  w0 的结果（第 7、8 节）与 w2a 的两个修复。w1 起的切片叠在 `main` 之上；
+  w1 的 ADR（`ADR-0025` 至 `ADR-0027`，状态"提议"）留在分支上，w2、w3 实测后
+  定稿再合入 `main`，期间可以直接修改。
 - M3 结束时代码与测试只在 Linux 上运行过：SQLite 与 PostgreSQL 各 383 个测试
   通过，Web 界面测试 69 个通过。w0 在 Windows 上实测后，第 7 节中关于
   Windows 行为的判断已部分复现，未注明实测的仍只来自阅读代码。
 - M3 的遗留问题见 [M3 验收记录](../acceptance/m3.md)末尾的
-  "已知问题与后续事项"，用户要求先记录、以后处理。
+  "已知问题与后续事项"，用户要求先记录、以后处理。另记一项：
+  `server/migrate.py` 以 `str(engine.url)` 把地址交给 Alembic，口令被显示为
+  `***`；只影响 `migrations/env.py` 中没有传入连接时的分支，现有代码走不到。
 
 ## 2. 用户已确认的决定
 
@@ -38,6 +39,13 @@ Windows 适配（2026-12-14）：
 7. 不提供 Windows 容器镜像。
 8. Windows 适配排在 P1 增强之前。
 9. 第 6 节的其余取舍按其中的建议处理。
+10. TLS：首版不跟随宿主机的任何 Git 配置，由 code-syncer 自己管理；Windows 上
+    固定 schannel 与 `schannelCheckRevoke=best-effort`（`ADR-0025`）。
+11. 对宿主机的改动（安装软件、启用 Windows 功能、修改系统设置）由用户操作，
+    会话只给出反馈与步骤；WSL 内部可以自行操作。安装与服务的测试用
+    Windows Sandbox（用户已启用该功能）。
+12. `docs/` 只放有长期价值的结论，阶段性的过程信息不入库。
+13. w1 的 ADR 在 w2、w3 实测后再合入 `main`。
 
 沿用的既有决定：
 
@@ -198,8 +206,9 @@ w0 在 Windows 11（x86_64，Git for Windows 2.56.1）上实测，上面各项�
 阅读代码得出、尚未实测的：
 
 - Ctrl+C 与服务停止会同时送达 Git 子进程，返回码为正数，`returncode < 0`
-  不成立，运行会被记为普通失败；w3 需要 `CREATE_NEW_PROCESS_GROUP` 并重新
-  定义"被中断"。独立 Worker 没有处理 `SIGBREAK`。
+  不成立，运行会被记为普通失败；`cli.main` 没有注册 `SIGBREAK`（三个入口都
+  需要，原因见 `ADR-0026`）。处理方式见 `ADR-0026`（Git 以
+  `CREATE_NO_WINDOW` 启动，Ctrl+C 与 Ctrl+Break 都不送达）。
 - Job Object 在 `Popen` 之后才绑定，Git 可能已派生子进程。
 - 环境变量白名单除 `SYSTEMROOT` 外，还要逐项确定 `TEMP`、`TMP` 等。
 
