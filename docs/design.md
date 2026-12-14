@@ -607,7 +607,7 @@ sequenceDiagram
   中断与 `TIMEOUT` 规则处理，保留缓存。其他非零退出暂按缓存损坏处理（例如被
   别处的信号终止的检查，M3 遗留问题）；其中 dubious ownership
   （缓存目录的属主与 Worker 的运行账户不同）与"不是仓库"的退出码相同，如何
-  区分在 w2 实测确定（待验证）。
+  区分在 w6 以服务账户实测确定（待验证）。
 
 ### 8.7 Git 运行环境加固
 
@@ -723,15 +723,15 @@ Server 记下下发的每个凭据的版本（`Run.credential_versions`、
 
 ### 8.10 Windows 上的 Git 运行
 
-（`REQ-NFR-01`、`ADR-0025`、`ADR-0026`；标注"待验证"的由 w2、w3 实测确定）
+（`REQ-NFR-01`、`ADR-0025`、`ADR-0026`）
 
 - **TLS**：不读取宿主机的 Git 配置（同第 8.7 节）。每次调用设置
   `http.sslBackend=schannel` 与 `http.schannelCheckRevoke=best-effort`，信任
   Windows 证书库；Git 服务器配置了 CA 时再设置 `http.schannelUseSSLCAInfo=true`
   与 `http.sslCAInfo`，此时只信任该 CA。
 - **环境变量**：在第 8.7 节的白名单之外透传 `SYSTEMROOT`（没有它 Git 无法联网）、
-  `WINDIR`、`COMSPEC`、`PATHEXT`；`TEMP`、`TMP` 指向运行的临时目录，`HOME`、
-  `USERPROFILE` 指向运行内的隔离主目录（待验证）。
+  `WINDIR`、`COMSPEC`、`PATHEXT`；`TEMP`、`TMP`、`TMPDIR` 指向运行的临时目录，
+  `HOME`、`USERPROFILE` 指向运行内的隔离主目录。
 - **askpass**：与 Linux 相同的 sh 脚本，由 Git for Windows 自带的 `sh` 执行。
 - **缓存仓库**：以 `--ref-format=reftable` 创建。打开缓存时的检查为
   `git rev-parse --is-bare-repository --show-ref-format`，期望输出 `true` 与
@@ -741,11 +741,12 @@ Server 记下下发的每个凭据的版本（`Run.credential_versions`、
   并说明原因。NTFS 默认不区分大小写，files 格式下 `main` 与 `Main` 会互相覆盖
   或使 Git 崩溃，保留名（`con`）与 NTFS 不允许的字符（`"`、`|`）使整次拉取
   失败。系统与全局配置已被隔离，处理 dubious ownership 的 `safe.directory` 只能
-  经 `-c` 设置（第 8.6 节，待验证）。
+  经 `-c` 设置（第 8.6 节，w6 实测）。
 - **启动检查**：Worker 启动时要求 Git for Windows ≥ 2.48（reftable 需要 2.45；
   schannel 对配置了 CA、以 IP 地址访问的服务器校验证书需要 2.47.1 起携带的
   cURL 8.11，均已用便携版实测），并确认 Git 安装目录下有 `usr\bin\ssh.exe`
-  与 `usr\bin\sh.exe`，否则拒绝启动并说明原因（MinGit 等精简发行版没有它们）。
+  与 `usr\bin\sh.exe`、`git lfs version` 可用（git-lfs 是安装程序的可选组件），
+  否则拒绝启动并说明原因（MinGit 等精简发行版没有它们）。
 - **ssh**：`GIT_SSH_COMMAND` 使用 Git 安装目录下 `usr\bin\ssh.exe` 的绝对路径
   （由 `git --exec-path` 推出安装目录），与其他参数一样按 shell 规则转义（路径
   通常含空格），不使用 Windows 自带的 OpenSSH；第 8.9 节的选项不变。

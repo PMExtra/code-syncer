@@ -1,6 +1,6 @@
 # ADR-0025 Windows 上的 Git 运行环境
 
-- 状态：提议（w2 实测后定稿）
+- 状态：已接受
 - 日期：2026-12-14
 
 ## 背景
@@ -35,9 +35,9 @@ askpass 是 `#!/bin/sh` 脚本，SSH 命令行使用 `/dev/null` 并按 POSIX �
   服务器配置了 CA 时再设置 `http.schannelUseSSLCAInfo=true` 与 `http.sslCAInfo`。
   Linux 不变（OpenSSL，系统 CA 或服务器配置的 CA）。
 - **环境变量白名单**：Windows 上在现有白名单之外透传 `SYSTEMROOT`、`WINDIR`、
-  `COMSPEC` 与 `PATHEXT`；`TEMP` 与 `TMP` 指向本次运行的临时目录，`HOME` 与
-  `USERPROFILE` 指向运行内的隔离主目录，不透传 `APPDATA`、`LOCALAPPDATA` 等
-  用户目录。每一项是否必需、是否足够由 w2 实测确定。
+  `COMSPEC` 与 `PATHEXT`；`TEMP`、`TMP` 与 `TMPDIR` 指向本次运行的临时目录，
+  `HOME` 与 `USERPROFILE` 指向运行内的隔离主目录，不透传 `APPDATA`、
+  `LOCALAPPDATA` 等用户目录（全部测试在这样的环境中通过，含 LFS）。
 - **askpass 沿用 sh 脚本**：不改用凭据助手。脚本与 Linux 相同，由 Git for
   Windows 自带的 `sh` 执行。
 - **只用 Git for Windows 自带的 ssh**：`GIT_SSH_COMMAND` 使用 Git 安装目录下
@@ -63,7 +63,8 @@ askpass 是 `#!/bin/sh` 脚本，SSH 命令行使用 `/dev/null` 并按 POSIX �
   格式不是 `reftable` 时删除重建（缓存本来可以随时重建）；删除失败时间隔 1 秒
   再试，共尝试 5 次，仍失败则该次运行以 `INTERNAL_ERROR` 失败。检查在取消、
   停止或超时期间被结束或以非零退出时，按中断与 `TIMEOUT` 处理并保留缓存；其他非零退出暂按缓存
-  损坏处理，其中 dubious ownership 与"不是仓库"如何区分在 w2 确定（待验证）。
+  损坏处理；其中 dubious ownership 与"不是仓库"如何区分，在 w6 以服务账户实测
+  后决定（需要另一个账户，见"影响"）。
   Linux 不变，仍用 files 后端。
 - **最低版本**：Git for Windows ≥ 2.48，并须包含 git-lfs（安装时的默认组件）。
   reftable 自 2.45 起可用，`best-effort` 自 2.27 起可用；但 2.45 实测时，配置了
@@ -114,7 +115,9 @@ askpass 是 `#!/bin/sh` 脚本，SSH 命令行使用 `/dev/null` 并按 POSIX �
 - 数据目录或缓存目录的路径含空白等字符时，SSH 运行失败；HTTPS 不受影响。
 - 缓存目录的属主与 Worker 的运行账户不同时，Git 可能报 "dubious ownership"
   而使缓存检查失败；系统与全局配置已被隔离，能否经 `-c safe.directory` 处理
-  由 w2 实测。在此之前它按缓存损坏处理：缓存被删除后完整重新获取，或因无权
+  在 w6 以服务账户实测。在此之前它按缓存损坏处理：缓存被删除后完整重新获取，或因无权
   删除而每次运行都以 `INTERNAL_ERROR` 失败。
-- Windows 与 Linux 的缓存仓库格式不同；git-lfs 在 reftable 仓库中的行为由
-  w2 的 LFS 测试验证。
+- Windows 与 Linux 的缓存仓库格式不同；git-lfs 在 reftable 仓库中工作正常
+  （LFS 集成测试在 Windows 上通过）。
+- Worker 启动时在 Windows 上还检查 `git lfs version`：git-lfs 是 Git for
+  Windows 安装程序中的可选组件。

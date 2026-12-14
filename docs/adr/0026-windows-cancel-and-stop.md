@@ -1,6 +1,6 @@
 # ADR-0026 Windows 上的取消与停止
 
-- 状态：提议（w3 已实测；与 w2、w3 一同合入时定稿）
+- 状态：已接受
 - 日期：2026-12-14
 
 ## 背景
@@ -41,9 +41,9 @@ Windows 上不会被送达，`Popen.send_signal(SIGTERM)` 等于直接终止进�
     （`SIGBREAK`，与 SIGTERM 同样处理）按停止处理，行为与 Linux 的 Ctrl+C、
     SIGTERM 相同（Worker 中断执行中的运行并上报，一体化先停内置 Worker
     再停 Server）。
-  - 服务：服务包装程序以 Ctrl+C 通知服务进程停止（`ADR-0027`），之后的行为与
-    控制台相同。包装程序等待服务进程退出的时限与 systemd 单元的
-    `TimeoutStopSec` 相同：Worker 与一体化 90 秒，Server 30 秒。
+  - 服务：服务包装程序同样以 Ctrl+C 或 Ctrl+Break 通知服务进程停止，之后的
+    行为与控制台相同。选用哪个包装程序、等待服务进程退出的时限，由 Windows
+    交付的决定确定（w6 实测后另行记录）。
 - **系统关机**：Windows 关机时给服务的时间可能少于一体化上报所需的约 15 秒；
   来不及上报的运行由租约过期回收，与崩溃相同（第 9.3 节）。
 
@@ -66,7 +66,8 @@ Windows 上不会被送达，`Popen.send_signal(SIGTERM)` 等于直接终止进�
   `TerminateJobObject` 与 `NtResumeProcess`（`worker/winjob.py`）。
 - 取消或停止期间自行失败的 Git 在 Windows 上记为中断而不是失败，比 Linux 略宽。
 - 集成测试在 Windows 上用 `CTRL_BREAK_EVENT` 停止服务进程（服务进程以
-  `CREATE_NEW_PROCESS_GROUP` 启动），代替 SIGTERM；同时验证 Git 收不到该事件。
+  `CREATE_NEW_PROCESS_GROUP` 启动），代替 SIGTERM。Git 收不到该事件由单元测试
+  验证（去掉 `CREATE_NO_WINDOW` 时该测试失败）。
 - `cli.main` 为 `server`、`worker` 与 `all-in-one` 像处理 SIGTERM 一样注册
   `SIGBREAK` 的处理函数。否则独立 Worker
   直接被结束，不上报被中断的运行（由租约过期回收）；`server`（以及一体化在停止
