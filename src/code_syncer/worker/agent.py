@@ -192,8 +192,14 @@ class WorkerAgent:
             # Ctrl+C cut that wait short, the next worker to start removes what is left.
             with self._lock:
                 idle = self._active == self._probing == self._checking == 0
-            if self._scratch is not None and idle:
-                self._scratch.close()
+            if idle:
+                self.close()
+
+    def close(self) -> None:
+        """Release this worker's directory for run files (Windows); repeatable. Call it
+        once no run is left, as ``run_forever`` does on its way out."""
+        if self._scratch is not None:
+            self._scratch.close()
 
     def _run_forever(self, stop: threading.Event) -> None:
         last_heartbeat = 0.0

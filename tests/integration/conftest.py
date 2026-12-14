@@ -131,7 +131,10 @@ def platform(settings: Settings, tmp_path: Path) -> Iterator[Platform]:
         agent = WorkerAgent(
             WorkerClient("http://testserver", token, http=worker_http), tmp_path / "cache"
         )
-        yield Platform(app=app, settings=settings, api=api, agent=agent)
+        try:
+            yield Platform(app=app, settings=settings, api=api, agent=agent)
+        finally:
+            agent.close()
 
 
 @dataclass

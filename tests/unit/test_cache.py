@@ -174,3 +174,15 @@ def test_worker_clears_run_directories_left_by_a_crash_adr_0025(tmp_path: Path) 
     finally:
         live.close()
     assert not live.path.exists() and not list(base.glob("*.lock"))
+
+
+@pytest.mark.skipif(not IS_WINDOWS, reason="the scratch directory is Windows'")
+def test_closing_a_worker_releases_its_directory_adr_0025(tmp_path: Path) -> None:
+    from code_syncer.worker.agent import WorkerAgent
+
+    agent = WorkerAgent(SimpleNamespace(), tmp_path / "cache")  # type: ignore[arg-type]
+    assert agent.scratch is not None and agent.scratch.is_dir()
+    agent.close()
+    agent.close()  # twice is fine
+    assert not agent.scratch.exists()
+    assert not list((tmp_path / "cache" / "tmp").glob("*.lock"))

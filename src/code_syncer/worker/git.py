@@ -583,6 +583,7 @@ class Scratch:
     behind with keys in them, and that nothing else would ever remove."""
 
     def __init__(self, base: Path) -> None:
+        self._closing = threading.Lock()
         base.mkdir(parents=True, exist_ok=True)
         # Each lock is checked as its directory is found: a lock is made before its
         # directory, so a worker starting meanwhile is seen as live.
@@ -621,7 +622,11 @@ class Scratch:
 
     def close(self) -> None:
         """Remove the directory, then the lock: should the directory stay behind, the
-        next worker finds it without a lock and removes it."""
+        next worker finds it without a lock and removes it. Safe from any thread."""
+        with self._closing:
+            self._close()
+
+    def _close(self) -> None:
         if self._lock is None:
             return
         try:
