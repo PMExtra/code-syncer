@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import queue
 import re
+import signal
 import socket
 import ssl
 import subprocess
@@ -39,6 +40,8 @@ class Proc:
             stderr=subprocess.STDOUT,
             text=True,
             env={**os.environ, **env},
+            # Windows: its own group, so that Ctrl+Break reaches it alone (interrupt()).
+            creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0),
         )
         threading.Thread(target=self._pump, daemon=True).start()
 
@@ -65,6 +68,14 @@ class Proc:
         while not self.lines.empty():
             self.output.append(self.lines.get_nowait())
         return "".join(self.output)
+
+    def interrupt(self) -> None:
+        """Ask the service to stop as its service manager would: SIGTERM on POSIX,
+        Ctrl+Break on Windows, where SIGTERM would end the process outright (ADR-0026)."""
+        if sys.platform == "win32":
+            self.proc.send_signal(signal.CTRL_BREAK_EVENT)
+        else:
+            self.proc.send_signal(signal.SIGTERM)
 
     def stop(self) -> None:
         self.proc.terminate()

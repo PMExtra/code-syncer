@@ -352,8 +352,12 @@ def main(argv: list[str] | None = None) -> int:
     service = args.command in SERVICES
     # systemctl stop and docker stop send SIGTERM: a service stops as on Ctrl+C, so a
     # Worker ends its runs and reports them (design §9.3) instead of dying on the spot.
+    # Ctrl+Break on Windows likewise (ADR-0026); uvicorn takes it over while serving
+    # but raises it again after its shutdown, which would otherwise end the process.
     if service and threading.current_thread() is threading.main_thread():
         signal.signal(signal.SIGTERM, _terminate)
+        if sys.platform == "win32":
+            signal.signal(signal.SIGBREAK, _terminate)
     try:
         return int(args.func(args))
     except ConfigError as exc:

@@ -1,4 +1,5 @@
-"""SIGTERM stops a service as Ctrl+C does (design §9.3, §18.1; REQ-NFR-02).
+"""SIGTERM, and Ctrl+Break on Windows, stop a service as Ctrl+C does (design §9.3,
+§18.1; REQ-NFR-02, ADR-0026).
 
 systemctl stop and docker stop send SIGTERM; without a handler Python would die at
 once and skip ending and reporting the runs in progress.
@@ -6,7 +7,6 @@ once and skip ending and reporting the runs in progress.
 
 from __future__ import annotations
 
-import signal
 from pathlib import Path
 
 from tests.integration.processes import Proc, free_port
@@ -23,7 +23,7 @@ def test_worker_stops_cleanly_on_sigterm_req_nfr_02(tmp_path: Path) -> None:
     )
     try:
         worker.wait_for(r"server unreachable")  # its handler is in place by now
-        worker.proc.send_signal(signal.SIGTERM)
+        worker.interrupt()
         assert worker.proc.wait(timeout=30) == 0, worker.drain()
     finally:
         worker.stop()
@@ -42,7 +42,7 @@ def test_all_in_one_stops_its_worker_while_still_serving_req_nfr_02(
     )
     try:
         server.wait_for(r"Uvicorn running")
-        server.proc.send_signal(signal.SIGTERM)
+        server.interrupt()
         server.wait_for(r"built-in worker stopped")
         server.wait_for(r"Shutting down")
         assert server.proc.wait(timeout=30) == 0, server.drain()
