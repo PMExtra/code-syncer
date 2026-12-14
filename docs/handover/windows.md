@@ -2,7 +2,7 @@
 
 - 日期：2026-12-14
 - 读者：在 Windows 环境中接手适配工作的新会话。
-- 状态：w0 与 w2a 已合入 `main`；w1、w2 在分支上完成，等待 w3。Windows 适配验收后删除本文件。
+- 状态：w0 与 w2a 已合入 `main`；w1、w2、w3 在分支上完成，等待合入。Windows 适配验收后删除本文件。
 
 上一个会话在 macOS 上的容器里工作，它的会话记忆不会带到新环境，因此本文件
 同时记录了用户确认过的决定与工作流程。动手之前先读完本文件与 `AGENTS.md`。
@@ -212,14 +212,15 @@ w0 在 Windows 11（x86_64，Git for Windows 2.56.1）上实测，上面各项�
 - mypy 在 Windows 上报 `signal.SIGKILL`、`os.geteuid`、`resource.getrusage`
   不存在。
 
-阅读代码得出、尚未实测的：
+上面各项的处理状态（w2、w3 之后）：
 
-- Ctrl+C 与服务停止会同时送达 Git 子进程，返回码为正数，`returncode < 0`
-  不成立，运行会被记为普通失败；`cli.main` 没有注册 `SIGBREAK`（三个入口都
-  需要，原因见 `ADR-0026`）。处理方式见 `ADR-0026`（Git 以
-  `CREATE_NO_WINDOW` 启动，Ctrl+C 与 Ctrl+Break 都不送达）。
-- Job Object 在 `Popen` 之后才绑定，Git 可能已派生子进程。
-- 环境变量白名单除 `SYSTEMROOT` 外，还要逐项确定 `TEMP`、`TMP` 等。
+- 已解决：askpass（实测可用，未改）；`_ssh_command` 的 `/dev/null`、转义、路径与
+  私钥（w2）；`SYSTEMROOT`、TLS、缓存格式（w2）；结束 Git 的子进程（w3，Job
+  Object，`worker/winjob.py`；POSIX 的函数改名为 `_kill_posix_group`）；
+  Windows 上"被中断"的判定（w3）；`cli.py` 注册 `SIGBREAK`（w3）；Ctrl+C 与
+  Ctrl+Break 不送达 Git（w3，`CREATE_NO_WINDOW`，实测确认）。
+- 未处理：`server/run_logs.py`（w4）；`PUSH_COMMAND_BUDGET`（相关测试在 Windows
+  上通过，w7 用长 ref 名再验证）；`packaging/`（w6）；测试中的 `sshd`（w5）。
 
 Windows 上的测试基线（每个切片都与之对比）：
 
@@ -228,11 +229,13 @@ Windows 上的测试基线（每个切片都与之对比）：
 | w0 | 110 通过、17 失败、256 错误 | 305 通过、73 失败、5 跳过 |
 | w2a 之后 | 312 通过、67 失败、5 跳过 | 312 通过、67 失败、5 跳过 |
 | w2 之后 | 385 通过、5 失败、5 跳过 | 385 通过、5 失败、5 跳过 |
+| w3 之后 | 392 通过、5 跳过 | 392 通过、5 跳过 |
 
 w0 的 SQLite 一行合计 383：SSH 测试在数据库夹具（alembic 的 `%` 问题）就已
 报错，没有走到跳过。
 w2a 新增一个回归测试，合计 384；w2 之后合计 395（Linux 上 393 通过，2 个只在
-Windows 上运行的测试跳过）。w2 之后的 5 个失败都属于 w3：取消时 Git 的子进程
+Windows 上运行的测试跳过）；w3 之后合计 397，Windows 上除 5 个 SSH 测试外全部
+通过（Linux 上 4 个只在 Windows 上运行的测试跳过）。w2 之后的 5 个失败都属于 w3：取消时 Git 的子进程
 （`test_cancel_stops_git_helpers`、`test_stopping_the_worker_ends_probes…`）、
 SIGTERM（`test_shutdown` 两个）与测试中的 `kill -TERM $PPID` 别名。
 
@@ -245,7 +248,9 @@ w2 留下、需要另行实测的：
 - Windows 上的 SSH 只验证了命令行与私钥（两个 ssh-keygen 都能加载），没有端到端
   连接过 sshd（w5）。
 - `WorkerAgent._run_forever` 中提交任务时按下 Ctrl+C，`_active` 可能被减两次
-  （原有问题，评审发现），w3 一并处理。
+  （原有问题，评审发现）：w3 已改为每个名额只释放一次。仍接受的边界情况：
+  Ctrl+C 恰好落在 `submit` 入队之后、返回之前，且收尾时再次按下 Ctrl+C，此时
+  排队的任务不计数运行，可能在它结束前删除临时目录。
 
 w0 用仓库外的临时补丁（向 Git 透传 `SYSTEMROOT`、加
 `-c http.sslBackend=openssl`，以及上面两项测试侧的修正）诊断过：补丁之后只剩
