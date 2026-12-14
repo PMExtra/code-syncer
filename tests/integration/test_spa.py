@@ -57,3 +57,28 @@ def test_without_a_build_there_is_no_page(settings: Settings, tmp_path: Path) ->
     with TestClient(create_app(settings, static_dir=tmp_path / "none")) as client:
         assert client.get("/").status_code == 404
         assert client.get("/healthz").status_code == 200
+
+
+def test_assets_stay_inside_their_directory_req_ui_01_req_nfr_01(
+    settings: Settings, built: Path
+) -> None:
+    """Windows also separates paths with a backslash and has drive letters: neither
+    reaches a file outside ``assets`` (encoded or not)."""
+    (built / "secret.txt").write_text("secret")
+    outside = built.parent / "outside.txt"
+    outside.write_text("outside")
+    with TestClient(create_app(settings, static_dir=built)) as client:
+        # httpx itself folds a literal "/assets/../x" into "/x", so only forms it sends
+        # as they are reach the server; Starlette's StaticFiles does the checking.
+        for path in (
+            "/assets/%2e%2e/secret.txt",
+            "/assets/..%5csecret.txt",
+            "/assets/..%5C..%5Coutside.txt",
+            "/assets/..\\secret.txt",
+            f"/assets/{outside.as_posix()}",
+            f"/assets/{outside}",
+            "/assets/C:%5cWindows%5cwin.ini",
+        ):
+            r = client.get(path)
+            assert r.text not in ("secret", "outside"), path
+            assert r.status_code == 404 or r.text == INDEX, path
