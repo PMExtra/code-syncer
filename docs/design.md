@@ -1930,7 +1930,12 @@ docs/        需求、设计、ADR
 - `packaging/build.sh` 在开发容器中运行：构建前端与 wheel，按 `uv.lock` 导出带
   哈希的依赖清单，下载并校验 `packaging/versions.env` 中固定版本与 SHA-256 的
   Python 运行时与 git-lfs，用 `uv pip install --target` 按目标架构的
-  manylinux_2_28 安装依赖，打包两种架构，输出到 `dist/`。
+  manylinux_2_28 安装依赖，打包两种架构，输出到 `dist/`。Windows 安装包同时
+  构建：依赖清单中的环境条件按 Windows 判断后（pip 按构建机判断，会漏掉只在
+  Windows 上需要的依赖；对 3.15.0 至 3.15.99 答案不一、或依赖 Windows 版本号的
+  条件使构建失败），以固定版本的 pip 下载 `win_amd64` 的 wheel（校验哈希），加上
+  校验过的 Shawl，打成文件按名排序、时间取最后一次提交的 zip（`WINDOWS=0`
+  跳过）。
 - `packaging/smoke.sh` 在断网容器中验证每个安装包（Rocky Linux 8 与 Debian 13，
   两种架构）：在严格的 umask 下运行 `install.sh --no-systemd`，检查重复安装、
   角色与降级保护、文件权限，以 `code-syncer` 用户启动一体化服务，检查
@@ -1948,41 +1953,52 @@ Linux 的构建环境中与 Linux 安装包一同构建（版本与哈希同样�
 | 路径 | 内容 |
 | --- | --- |
 | `wheels/` | `code_syncer` 与全部依赖的 wheel（适用于 CPython 3.15 `win_amd64`，含 `abi3` 与纯 Python），按 `uv.lock` 导出的带哈希依赖清单 |
-| `bin/code-syncer.cmd` | 控制台入口：以 `-I` 运行版本目录中虚拟环境的 Python 的 `code_syncer` 模块（Ctrl+C 后 cmd 是否询问"终止批处理"由 w6 检查，必要时换用其他启动方式） |
 | `bin/shawl.exe` | 服务包装程序 Shawl |
 | `config.example.yaml` | 示例配置 |
 | `install.ps1` | 安装脚本 |
 | `licenses/` | Shawl 的许可证；Python 依赖的许可证在各自的 `dist-info` 中 |
 
 - 主机要求：Windows 10 及以上或 Windows Server 2019 及以上，x86_64；Python 3.15
-  x86_64（CPython 标准构建，为所有用户安装，不在用户目录下；安装途径在 w6
-  确认）；运行 Worker（含一体化）时需要 Git for Windows ≥ 2.48 x86_64，含
-  git-lfs：`worker` 角色与 `-Service worker|all-in-one` 时缺少即拒绝，`server`
-  角色只提示。
-- `install.ps1`（管理员运行，兼容 Windows PowerShell 5.1，可重复执行）：
+  x86_64（CPython 正式版、标准构建，为所有用户安装，不在用户目录下，如 python.org
+  安装程序选择"Install for all users"；也可用 `-Python` 指定）；运行 Worker（含
+  一体化）时需要 Git for Windows ≥ 2.48 x86_64，含 git-lfs：`worker` 角色与
+  `-Service worker|all-in-one` 时缺少即拒绝，`server` 角色只提示。
+- `install.ps1`（管理员运行，兼容 Windows PowerShell 5.1，可重复执行；以
+  `-InstallRoot` 与 `-DataRoot` 指定目录且不注册服务时可不提升权限试装，此时
+  安装者自己保留访问权限）：
   - 检查系统版本与架构、Python 与 Git，不符合时拒绝安装，指出缺少什么、要求的
     版本与获取方式；
   - 在 `C:\Program Files\code-syncer\releases\<版本>` 用主机上的 Python 创建
     虚拟环境，从 `wheels/` 离线安装（`--no-index`、校验哈希），`current` 是
-    指向它的目录联接；入口以隔离模式（`-I`）运行该虚拟环境中的 Python；
-  - 主机角色、降级保护、示例配置与主密钥的处理与 `install.sh` 相同，配置与数据
+    指向它的目录联接；控制台入口 `bin\code-syncer.exe` 在安装时用虚拟环境中
+    pip 自带的 distlib 生成，以隔离模式（`-I`）运行该虚拟环境中的 Python（不用
+    `.cmd`：cmd 在每次 Ctrl+C 后会询问"终止批处理作业"）；
+  - 主机角色、降级保护、示例配置与主密钥的处理与 `install.sh` 相同（示例配置中的
+    默认数据目录换成实际的 `-DataRoot`；先设好访问控制列表再写主密钥），配置与数据
     在 `C:\ProgramData\code-syncer`（`config.yaml`、`master_key`、`data\`、
-    `cache\`、`role`）；
+    `cache\`、`logs\`（服务日志）、`role`）；
   - 设置 `C:\ProgramData\code-syncer` 的访问控制列表：不继承上级目录，
     `SYSTEM` 与 `Administrators` 完全控制；注册服务时加入服务账户的授权（对配置
     只读、对 `data\` 与 `cache\` 可写、可读 `master_key`），之后再次运行时保持；
   - `-Service <server|worker|all-in-one>` 可选：用 Shawl 注册名为 `code-syncer`
     的服务，以虚拟服务账户 `NT SERVICE\code-syncer` 运行，启动类型为手动、
-    不启动；异常退出后重启。Shawl 直接启动虚拟环境中的 `python.exe -I -m
-    code_syncer`，不经过 `.cmd`。虚拟环境的 `python.exe` 会再启动真正的解释器，
-    w6 验证 Ctrl+C 与超时后的强制结束都能到达解释器及其 Git。
+    不启动；异常退出后 5 秒重启。Shawl 经 `current` 启动虚拟环境中的
+    `python.exe -I -m code_syncer`，工作目录为数据目录，日志写入 `logs\`；
+    以 `--kill-process-tree` 运行，超时后的强制结束经 Job Object 到达虚拟环境
+    `python.exe` 启动的真正解释器及其 Git。
 - 服务停止时 Shawl 向服务进程发送 Ctrl+C，Worker 与一体化等待至多 90 秒、
   Server 30 秒后强制结束；之后的行为与 Linux 的 SIGTERM 相同（第 9.3 节）。
   系统关机给服务的时间可能不足以上报被中断的运行，由租约过期回收。
-- 不注册服务时，以管理员身份在控制台运行；Ctrl+C 与 Ctrl+Break 都按停止处理。
-- 升级：运行新版本的 `install.ps1` 后重启服务；不支持降级，旧版本目录不自动删除。
+- 不注册服务时，以管理员身份在控制台运行 `bin\code-syncer.exe`；Ctrl+C 与
+  Ctrl+Break 都按停止处理。
+- 升级：运行新版本的 `install.ps1` 后重启服务；重装同一版本前先停止本安装的服务
+  （运行中的服务占用着该版本的文件），带 `-Service` 重新注册前先停止同名服务。不支持降级，旧版本目录不自动删除。虚拟环境中
+  pip 生成的启动器指向安装时的临时目录，安装脚本删除它们，只留解释器。
   主机上的 Python 被卸载或换成其他次版本时，重新运行安装脚本。
-- 验证：在断网的 Windows Sandbox 中，缺少 Python 或 Git 时拒绝安装；安装后检查
-  重复安装、降级保护与访问控制列表，注册并启动服务，检查 `/healthz`、初始
-  管理员登录、内置 Worker 上线，以及停止服务时被中断的运行正确上报。最低支持
-  版本在验收时另行测试。
+- 验证：`packaging/smoke-windows.ps1` 在断网的 Windows Sandbox 中（`smoke-windows.wsb`）
+  检查：缺少 Python 或 Git 时拒绝安装并给出指引；带 `-Service all-in-one` 安装后
+  服务以虚拟服务账户、手动启动、经 `current` 运行，访问控制列表正确，
+  `bin\code-syncer.exe` 可运行；启动服务后 `/healthz`、初始管理员登录、内置 Worker
+  上线；停止服务时内置 Worker 先于 Server 停止，日志中没有异常；重复安装后访问
+  控制列表不变，降级被拒绝。被中断的运行正确上报、服务运行中升级与最低支持版本
+  在验收时另行测试。
