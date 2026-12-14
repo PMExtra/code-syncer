@@ -31,7 +31,8 @@
 ## Windows
 
 Windows 是目标平台，需要完整支持 Server、Worker 与一体化部署（`REQ-NFR-01`）。
-目前的代码与测试只在 Linux 上运行过。
+适配正在进行，进展与已知的不兼容点见
+[Windows 适配交接](../handover/windows.md)。
 
 环境：Windows 虚拟机，安装 Git for Windows（含 git-lfs 与 OpenSSH）。
 
@@ -49,14 +50,6 @@ Windows 是目标平台，需要完整支持 Server、Worker 与一体化部署�
 - **作为服务运行**：开机启动、停止与重启、异常退出后的恢复、升级。
 - **离线安装**：在无互联网的主机上完成安装。
 
-阅读代码发现的不兼容点（未在 Windows 上运行，需要在设计中逐项解决）：
-
-- 凭据经 `#!/bin/sh` 的 askpass 脚本传给 Git，脚本靠 `chmod` 获得执行权限；
-- SSH 命令行使用 `/dev/null` 并按 POSIX 规则转义，私钥文件靠 `0600` 保护，
-  而 Windows 的 OpenSSH 检查的是访问控制列表；
-- Git 在独立的进程组中运行、取消时结束整个进程组，Windows 上只结束 Git 本身；
-- 服务以 SIGTERM 停止，Windows 服务没有对应的信号；
-- 配置、主密钥与数据目录的保护依赖文件权限位；
-- 离线安装包、`install.sh` 与 systemd 单元只适用于 Linux，Windows 的交付与
-  服务形式尚未设计；
-- 集成测试依赖本机 `sshd` 与 POSIX 信号。
+适配期间，已知的不兼容点与实测结果见
+[Windows 适配交接](../handover/windows.md)；适配验收时，其中的决定与结论写入需求、
+技术设计或 ADR，尚未解决的项写入验收记录。

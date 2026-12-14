@@ -2,7 +2,7 @@
 
 - 日期：2026-12-14
 - 读者：在 Windows 环境中接手适配工作的新会话。
-- 状态：只有计划，适配工作尚未开始。Windows 适配验收后删除本文件。
+- 状态：w0 摸底已完成（结果见第 7、8 节）。Windows 适配验收后删除本文件。
 
 上一个会话在 macOS 上的容器里工作，它的会话记忆不会带到新环境，因此本文件
 同时记录了用户确认过的决定与工作流程。动手之前先读完本文件与 `AGENTS.md`。
@@ -11,13 +11,14 @@
 
 - M1–M3 已合入 `main` 并推送（`2763d1f`）。`ADR-0001` 至 `ADR-0024` 都已在
   `main` 上，结论不能修改，只能用新的 ADR 取代。
-- 分支 `windows/s0-requirements` 叠在 `main` 之上，只有文档改动：`REQ-NFR-01`
+- 分支按切片叠在 `main` 之上：`windows/s0-requirements`（只有文档：`REQ-NFR-01`
   写明 Windows 是目标平台；新增本文件；
-  [发布前环境测试清单](../acceptance/pre-release.md)列出 Windows 上要测的内容
-  与阅读代码发现的不兼容点。
-- 代码与测试只在 Linux 上运行过：SQLite 与 PostgreSQL 各 383 个测试通过，
-  Web 界面测试 69 个通过。没有任何一行在 Windows 上执行过，下面关于 Windows
-  行为的判断都来自阅读代码，需要实测确认。
+  [发布前环境测试清单](../acceptance/pre-release.md)列出 Windows 上要测的内容）、
+  `windows/w0-survey`（w0 的结果，写入本文件第 7、8 节）、
+  `windows/w2a-unblock-tests`（第一个代码切片）。均未合入 `main`。
+- M3 结束时代码与测试只在 Linux 上运行过：SQLite 与 PostgreSQL 各 383 个测试
+  通过，Web 界面测试 69 个通过。w0 在 Windows 上实测后，第 7 节中关于
+  Windows 行为的判断已部分复现，未注明实测的仍只来自阅读代码。
 - M3 的遗留问题见 [M3 验收记录](../acceptance/m3.md)末尾的
   "已知问题与后续事项"，用户要求先记录、以后处理。
 
@@ -92,13 +93,14 @@ PostgreSQL 测试通过环境变量 `TEST_DATABASE_URL` 指定实例，例如
 | 切片 | 内容 | 说明 |
 | --- | --- | --- |
 | w0 摸底 | 在 Windows 上安装依赖并运行全部测试，记录失败与无法运行的项 | 不改代码；结果决定后面各切片的实际工作量 |
+| w2a 解除测试阻塞 | SQLite URL 交给 alembic 前转义 `%`；测试辅助以字节写 stdin | 用户决定先于 w1 做，使测试能在 Windows 上真正运行 |
 | w1 设计与 ADR | 设计文档补 Windows 的内容，新建 ADR 记录第 6 节的取舍；把第 2 节的交付决定写入 `REQ-NFR-01` | 不写代码；实测推翻第 6 节的建议时与用户讨论 |
 | w2 Git 执行层 | 凭据传给 Git 的方式、SSH 命令行与空设备、私钥文件保护、临时文件 | `src/code_syncer/worker/git.py` |
 | w3 取消与停止 | 取消时结束 Git 的全部子进程；控制台与服务的停止；一体化的停止顺序 | `worker/git.py`、`worker/agent.py`、`cli.py` |
 | w4 Server 侧文件 | 执行日志的改名与删除、主密钥与配置的访问保护、路径处理 | `server/run_logs.py`、`server/config.py` |
 | w5 测试可移植 | 集成测试对本机 `sshd`、POSIX 信号与 shell 的依赖改为可在 Windows 上运行，或写明跳过的理由 | `tests/integration/` 下的 `ssh_server.py`、`processes.py`、`git_server.py` |
 | w6 安装包与服务 | Windows 离线安装包、依赖检查与安装指引、可选的服务注册、升级与拒绝降级、构建脚本 | 对应 Linux 的 `packaging/` |
-| w7 验收 | 按[发布前环境测试清单](../acceptance/pre-release.md)测试，写验收记录，删除本文件 | — |
+| w7 验收 | 按[发布前环境测试清单](../acceptance/pre-release.md)测试，写验收记录，删除本文件 | 删除前确认本文件中仍有价值的内容都已有归宿：产品决定在需求，方案与取舍在设计或 ADR，未解决的项与只来自阅读代码、未经实测的判断在验收记录的已知问题；清单中指向本文件的链接随之改写 |
 
 w2、w3、w4 互相独立，可以按 w0 的结果调整顺序；w5 与它们穿插进行，每修好
 一块就让对应的测试在 Windows 上运行。上一个会话没有 Windows 环境，所以原计划
@@ -159,9 +161,70 @@ Linux 的 `install.sh`）。
   `tests/integration/test_shutdown.py` 与 `processes.py` 发送 POSIX 信号，
   部分单元测试用 shell 别名模拟 Git 的子进程。
 
+w0 在 Windows 11（x86_64，Git for Windows 2.56.1）上实测，上面各项中涉及
+取消、停止、信号与 `sshd` 的都已复现。另外发现了下面几项（均已复现）：
+
+- `server/migrate.py`：SQLite 的 URL 含百分号编码的 Windows 路径
+  （`C%3A%5C…`），交给 alembic 时触发 configparser 的插值错误，`migrate`
+  直接失败。
+- `worker/git.py` 的 `PASSTHROUGH_ENV` 不含 `SYSTEMROOT`：Git 无法建立任何
+  网络连接，HTTP(S) 同步全部失败。
+- `worker/git.py` 的 `_ssh_command` 拒绝含 `\` 的临时目录，Windows 上 SSH
+  远程全部失败。
+- TLS：`GIT_CONFIG_NOSYSTEM` 使 Git for Windows 安装时选择的后端失效，
+  不指定后端时自定义 CA 报 "revocation status is unknown"。`sslBackend=openssl`
+  可用；`sslBackend=schannel` 需加 `http.schannelUseSSLCAInfo=true` 才认
+  `http.sslCAInfo`。不指定后端时，Git 对 schannel 的特殊处理（吊销检查默认
+  `best-effort`、默认忽略 `sslCAInfo`）都不生效，所以吊销检查是严格的。
+  用户决定首版不跟随宿主的任何 Git 配置，由 code-syncer 自己管理整套 TLS
+  选项：Windows 上固定 `http.sslBackend=schannel` 与
+  `http.schannelCheckRevoke=best-effort`，Git 服务器配置了 CA 时再加
+  `http.schannelUseSSLCAInfo=true`；Linux 不变。w1 写入 ADR，并写明两项取舍：
+  开启 `schannelUseSSLCAInfo` 后只信任给定的 CA，不再用 Windows 证书库；
+  `best-effort` 在吊销服务器不可达时放行。schannel 的报错
+  文本（`SEC_E_*` 等）要补进错误分类。
+- 测试：`tests/integration/git_server.py` 以文本模式写 stdin，换行被转成
+  `\r\n`，`update-ref --stdin` 失败。
+- `worker/git.py` 以文本模式写 SSH 私钥，Windows 上换行变成 `\r\n`，Git
+  自带的 `ssh-keygen -y` 报 "invalid format"。askpass、CA 与 known_hosts
+  文件也是同样的写法，应统一写成 LF。
+- 两个 ssh 的差异：`0o600` 创建的私钥，Git 自带的 ssh 能用；Windows 自带的
+  OpenSSH 报 "Bad permissions"。w1 先确定用哪个 ssh，再定私钥的保护方式。
+- `_ssh_command` 的检查也拒绝空格，Windows 用户名常含空格，临时目录随之
+  不可用（读代码）。
+- mypy 在 Windows 上报 `signal.SIGKILL`、`os.geteuid`、`resource.getrusage`
+  不存在。
+
+阅读代码得出、尚未实测的：
+
+- Ctrl+C 与服务停止会同时送达 Git 子进程，返回码为正数，`returncode < 0`
+  不成立，运行会被记为普通失败；w3 需要 `CREATE_NEW_PROCESS_GROUP` 并重新
+  定义"被中断"。独立 Worker 没有处理 `SIGBREAK`。
+- Job Object 在 `Popen` 之后才绑定，Git 可能已派生子进程。
+- 环境变量白名单除 `SYSTEMROOT` 外，还要逐项确定 `TEMP`、`TMP` 等。
+
+Windows 上的测试基线（每个切片都与之对比）：
+
+| 时点 | SQLite | PostgreSQL |
+| --- | --- | --- |
+| w0 | 110 通过、17 失败、256 错误 | 305 通过、73 失败、5 跳过 |
+| w2a 之后 | 312 通过、67 失败、5 跳过 | 312 通过、67 失败、5 跳过 |
+
+w0 的 SQLite 一行合计 383：SSH 测试在数据库夹具（alembic 的 `%` 问题）就已
+报错，没有走到跳过。
+w2a 新增一个回归测试，合计 384。
+
+w0 用仓库外的临时补丁（向 Git 透传 `SYSTEMROOT`、加
+`-c http.sslBackend=openssl`，以及上面两项测试侧的修正）诊断过：补丁之后只剩
+9 个失败，都属于取消与停止、测试里的 POSIX shell 别名、非 UTF-8 文件名，以及
+测试启动的子进程里仍在用的 schannel。跳过的 5 个是 SSH 测试（本机没有
+`sshd`）。Linux 回归在 WSL（Debian）中运行，PostgreSQL 用 WSL 内 Docker 的
+`postgres:18-alpine`，映射到 `127.0.0.1:55432`。
+
 ## 8. 可能需要与用户讨论的阻塞点
 
-- askpass 脚本在 Git for Windows 下是否可用。
+- askpass 脚本在 Git for Windows 下是否可用：w0 实测可用，PATH 中只有
+  `Git\cmd` 时也可用，口令含 `% $ ' "` 无误。
 - 经 SSH 传输 LFS 对象：Linux 上也没有验证过，Windows 上风险更高。
 - 一体化的停止顺序在 Windows 服务下能否保持（内置 Worker 需要约 15 秒上报
   被中断的运行，服务控制管理器对停止有时限）。
