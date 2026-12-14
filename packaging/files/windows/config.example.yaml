@@ -1,0 +1,22 @@
+# Code Syncer configuration (design §17). Values here are overridden by
+# CODE_SYNCER_* environment variables and command-line flags.
+
+# --- Server and all-in-one ---------------------------------------------------
+data_dir: 'C:\ProgramData\code-syncer\data'
+master_key_file: 'C:\ProgramData\code-syncer\master_key'
+# database:
+#   url: postgresql+psycopg://code_syncer:secret@db.example.com/code_syncer
+server:
+  host: 127.0.0.1
+  port: 8080
+  # url: https://sync.example.com       # the address users and workers reach
+  # tls:
+  #   cert: 'C:\ProgramData\code-syncer\tls.crt'
+  #   key: 'C:\ProgramData\code-syncer\tls.key'
+
+# --- Standalone worker (code-syncer worker) ----------------------------------
+worker:
+  cache_dir: 'C:\ProgramData\code-syncer\cache'
+  # server_url: https://sync.example.com
+  # token_file: 'C:\ProgramData\code-syncer\worker_token'
+  # concurrency: 4

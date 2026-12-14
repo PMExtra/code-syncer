@@ -2,7 +2,9 @@
 # Build the offline packages (design §18.3, ADR-0024). Runs in the dev container:
 # needs uv, Node.js, curl, zstd, GNU tar and Python 3.15 (for bytecode), and
 # internet access for the pinned downloads.
-# Output: dist/code-syncer-<version>-linux-<arch>.tar.gz and dist/SHA256SUMS.
+# Output: dist/code-syncer-<version>-linux-<arch>.tar.gz,
+# dist/code-syncer-<version>-windows-x86_64.zip (design §18.4; WINDOWS=0 skips it)
+# and dist/SHA256SUMS.
 set -euo pipefail
 
 repo=$(cd "$(dirname "$0")/.." && pwd)
@@ -109,7 +111,8 @@ The licenses of the Python packages are in python/lib/python3.*/site-packages/
 *.dist-info/ next to each package.
 NOTE
 
-    cp -R packaging/files/. "$stage/"
+    # The Windows files (and its service wrapper) never go into the Linux package.
+    tar -C packaging/files --exclude=./windows -cf - . | tar -C "$stage" -xf -
     chmod 0755 "$stage/bin/code-syncer" "$stage/install.sh"
     echo "$version" > "$stage/VERSION"
     chmod -R u+rwX,go+rX,go-w "$stage"
@@ -118,6 +121,104 @@ NOTE
         -cf - -C "$work" "$name" | gzip -9n > "$out/$name.tar.gz"
     built+=("$name.tar.gz")
 done
+
+if [ "${WINDOWS:-1}" = 1 ]; then
+    # Windows (design §18.4): the dependencies as wheels for CPython 3.15 on win_amd64,
+    # installed by install.ps1 into a virtual environment of the host's own Python.
+    name="code-syncer-$version-windows-x86_64"
+    stage="$work/$name"
+    echo "==> $name"
+    mkdir -p "$stage/wheels" "$stage/bin" "$stage/licenses"
+    # pip judges environment markers by the build machine, not by --platform: decide
+    # them for Windows first (tzdata, say, is needed there only).
+    uv run -q --no-project --with "pip==$PIP_VERSION" python -I - \
+        "$work/requirements.txt" "$stage/wheels/requirements.txt" "$PYTHON_VERSION" <<'PY'
+import re, sys
+from pip._vendor.packaging.markers import Marker
+source, target, version = sys.argv[1:]
+windows = {
+    "sys_platform": "win32", "platform_system": "Windows", "os_name": "nt",
+    "platform_machine": "AMD64", "implementation_name": "cpython",
+    "platform_python_implementation": "CPython",
+    "python_version": ".".join(version.split(".")[:2]), "python_full_version": version,
+}
+kept, block = [], []
+def flush():
+    if not block:
+        return
+    first = block[0]
+    if " ; " in first:
+        req, marker = first.split(" ; ", 1)
+        marker = Marker(marker.rstrip(" \\"))
+        # Hosts run any 3.15.x on any Windows release: such a marker counts only when
+        # every one of them answers alike.
+        unknown = [v for v in ("platform_release", "platform_version") if v in str(marker)]
+        if unknown:
+            sys.exit(f"cannot decide {', '.join(unknown)} for Windows: {first.strip()}")
+        answers = {
+            marker.evaluate({**windows, "python_full_version": patch,
+                             "implementation_version": patch})
+            for patch in (f"{windows['python_version']}.{n}" for n in range(100))
+        }
+        if len(answers) > 1:
+            sys.exit(f"the answer depends on the 3.15 patch release: {first.strip()}")
+        if not answers.pop():
+            block.clear()
+            return
+        block[0] = req + " \\"
+    kept.extend(block)
+    block.clear()
+for line in open(source, encoding="utf-8").read().splitlines():
+    if line and not line.startswith((" ", "#")):
+        flush()
+    block.append(line)
+flush()
+open(target, "w", encoding="utf-8", newline="\n").write("\n".join(kept) + "\n")
+PY
+    # --no-deps: the list is complete (uv's lock); pip would judge the dependencies'
+    # own markers by the build machine again. install.ps1's --require-hashes checks it.
+    uv run -q --no-project --with "pip==$PIP_VERSION" python -I -m pip download -q --no-deps \
+        --dest "$stage/wheels" --platform win_amd64 --python-version "$py_minor" \
+        --implementation cp --only-binary=:all: --require-hashes -r "$stage/wheels/requirements.txt"
+    cp "$work"/wheel/*.whl "$stage/wheels/"
+    shawl_zip=$(fetch "https://github.com/mtkennerly/shawl/releases/download/v$SHAWL_VERSION/shawl-v$SHAWL_VERSION-win64.zip" "$SHAWL_SHA256")
+    shawl_legal=$(fetch "https://github.com/mtkennerly/shawl/releases/download/v$SHAWL_VERSION/shawl-v$SHAWL_VERSION-legal.zip" "$SHAWL_LEGAL_SHA256")
+    "$python" -I - "$shawl_zip" "$shawl_legal" "$stage" <<'PY'
+import sys, zipfile
+binary, legal, stage = sys.argv[1:]
+with zipfile.ZipFile(binary) as z:
+    open(f"{stage}/bin/shawl.exe", "wb").write(z.read("shawl.exe"))
+with zipfile.ZipFile(legal) as z:
+    [text] = [n for n in z.namelist() if n.endswith(".txt")]
+    open(f"{stage}/licenses/shawl.txt", "wb").write(z.read(text))
+PY
+    # bin\code-syncer.exe is made by install.ps1, which knows the final paths.
+    cp packaging/files/windows/install.ps1 packaging/files/windows/config.example.yaml "$stage/"
+    printf '%s\r\n' "$version" > "$stage/VERSION"
+    cat > "$stage/licenses/README.txt" <<'NOTE'
+shawl.txt  Shawl, the service wrapper, and what it is built from (MIT)
+The licenses of the Python packages are in the wheels under wheels\, and once
+installed in venv\Lib\site-packages\*.dist-info\.
+NOTE
+    # Reproducible: entries sorted, times from the last commit.
+    "$python" -I - "$work" "$name" "$out/$name.zip" "$epoch" <<'PY'
+import os, sys, time, zipfile
+work, name, target, epoch = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4])
+stamp = time.gmtime(max(epoch, 315532800))[:6]  # zip cannot go before 1980
+files = sorted(
+    os.path.relpath(os.path.join(d, f), work)
+    for d, _, fs in os.walk(os.path.join(work, name)) for f in fs
+)
+with zipfile.ZipFile(target, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as z:
+    for rel in files:
+        info = zipfile.ZipInfo(rel.replace(os.sep, "/"), stamp)
+        info.compress_type = zipfile.ZIP_DEFLATED
+        info.external_attr = 0o644 << 16
+        with open(os.path.join(work, rel), "rb") as fh:
+            z.writestr(info, fh.read())
+PY
+    built+=("$name.zip")
+fi
 
 cd "$out"
 sha256sum "${built[@]}" > SHA256SUMS
