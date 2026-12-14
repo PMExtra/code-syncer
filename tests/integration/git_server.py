@@ -22,6 +22,8 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import NameOID
 
+from code_syncer.worker.executor import CACHE_INIT_OPTIONS
+
 GIT_ENV = {
     "GIT_AUTHOR_NAME": "Test",
     "GIT_AUTHOR_EMAIL": "test@example.invalid",
@@ -320,7 +322,8 @@ class GitHttpServer:
     def create_repo(self, name: str) -> str:
         path = self.root / f"{name}.git"
         subprocess.run(
-            ["git", "init", "--bare", "--quiet", str(path)],
+            # As the worker's caches on Windows: NTFS folds case (ADR-0025).
+            ["git", "init", "--bare", "--quiet", *CACHE_INIT_OPTIONS, str(path)],
             check=True,
             env={**os.environ, **GIT_ENV},
         )

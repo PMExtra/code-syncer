@@ -5,7 +5,6 @@ from __future__ import annotations
 import hashlib
 import logging
 import os
-import shutil
 from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -30,11 +29,13 @@ from code_syncer.core.protocol import (
 from code_syncer.core.refs import is_valid_ref_name
 from code_syncer.core.rules import Rule, make_rule
 from code_syncer.worker.git import (
+    IS_WINDOWS,
     Canceled,
     GitError,
     GitSession,
     arg_batches,
     is_plain_http,
+    remove_tree,
 )
 from code_syncer.worker.lfs import LfsObject, LfsScanner, failed_objects
 
@@ -45,6 +46,9 @@ PUSH_BATCH = 500  # refs per push: fewer pushes vs. argv size and blast radius (
 # Characters of a push command line. git push takes refs only on its command line, and
 # Windows caps a whole command line at 32767 characters (design §16).
 PUSH_COMMAND_BUDGET = 30_000 if os.name == "nt" else 256_000
+CACHE_INIT_OPTIONS = ["--ref-format=reftable"] if IS_WINDOWS else []
+CACHE_FORMAT_CHECK = ["--show-ref-format"] if IS_WINDOWS else []  # git 2.45+
+CACHE_EXPECTED = ["true", "reftable"] if IS_WINDOWS else ["true"]
 FETCH_ATTEMPTS = 3
 
 
@@ -190,15 +194,22 @@ class RunExecutor:
 
     def _ensure_cache(self) -> None:
         if self.repo.exists():
+            # Windows caches keep refs in reftable: NTFS folds case and rejects some
+            # names that are valid refs (design §8.6, §8.10, ADR-0025).
             check = self.git.run(
-                ["rev-parse", "--is-bare-repository"], cwd=self.repo, check=False, quiet=True
+                ["rev-parse", "--is-bare-repository", *CACHE_FORMAT_CHECK],
+                cwd=self.repo,
+                check=False,
+                quiet=True,
             )
-            if check.returncode == 0 and check.stdout.strip() == "true":
+            # Ended by a cancel, stop or timeout: interrupted, not corrupt; keep it.
+            self.git.control.check()
+            if check.returncode == 0 and check.stdout.split() == CACHE_EXPECTED:
                 return
-            self.git.log(f"cache {self.repo.name} is corrupt; rebuilding")
-            shutil.rmtree(self.repo)
+            self.git.log(f"cache {self.repo.name} is corrupt or of another format; rebuilding")
+            remove_tree(self.repo)
         self.repo.parent.mkdir(parents=True, exist_ok=True)
-        self.git.run(["init", "--bare", "--quiet", str(self.repo)])
+        self.git.run(["init", "--bare", "--quiet", *CACHE_INIT_OPTIONS, str(self.repo)])
 
     def _ls_remote(self, remote: RemoteSpec) -> dict[str, str]:
         return parse_ls_remote(

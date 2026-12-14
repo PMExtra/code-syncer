@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import os
+import subprocess
 import threading
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -87,9 +87,13 @@ def test_ref_name_that_is_not_utf8_fails_alone(
     p, git = platform, git_server
     c1 = _repos(git)
     job = _job(p, git, {"refs/heads/main": c1})
-    heads = os.fsencode(git.root / "src.git" / "refs" / "heads")
-    with open(os.path.join(heads, b"\xd6\xd0\xce\xc4"), "w") as ref:  # GBK bytes
-        ref.write(c1 + "\n")
+    # GBK bytes, written through git: no file name can carry them on Windows, and
+    # reftable repositories keep no ref files at all.
+    subprocess.run(
+        ["git", "-C", str(git.root / "src.git"), "update-ref", "--stdin"],
+        input=b"update refs/heads/\xd6\xd0\xce\xc4 " + c1.encode() + b"\n",
+        check=True,
+    )
 
     run = _sync(p, job["id"])
     assert run["status"] == "partial", run
