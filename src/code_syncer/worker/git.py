@@ -135,6 +135,10 @@ def git_version_problem(windows: bool = IS_WINDOWS) -> str | None:
                     f"{'/'.join(tool)} is missing from the Git for Windows installation:"
                     " install the full Git for Windows (not MinGit)"
                 )
+        try:  # an optional component of the Git for Windows installer
+            subprocess.run(["git", "lfs", "version"], capture_output=True, check=True, timeout=30)
+        except OSError, subprocess.SubprocessError:
+            return "git-lfs is missing: install Git for Windows with its Git LFS component"
     return None
 
 
@@ -201,8 +205,6 @@ class GitSession:
         self.control = control
         self._log = log
         self.secrets = list(secrets)
-        if scratch is not None:
-            scratch.mkdir(parents=True, exist_ok=True)
         self.root = Path(tempfile.mkdtemp(prefix="code-syncer-run-", dir=scratch))
         self.home = self.root / "home"
         self.hooks = self.root / "hooks"
@@ -251,7 +253,16 @@ class GitSession:
                 ErrorCode.INTERNAL_ERROR,
                 f"the temp directory {self.root} has a space, quote, \\, % or $: SSH cannot use it",
             )
+        program = "ssh"
+        if IS_WINDOWS:  # before any file is written: nothing to clean up if it fails
+            git_ssh = windows_tool(*GIT_SSH)
+            if git_ssh is None:
+                raise GitError(ErrorCode.INTERNAL_ERROR, "Git for Windows' ssh is missing")
+            program = git_ssh.as_posix()
         key = self.root / f"ssh-key-{remote.id}"
+        # The run directory is already private on Windows too: CPython creates
+        # mkdtemp's 0o700 directory with an ACL for the owner, SYSTEM and Administrators
+        # only, so the key is never readable by others before its own ACL is set.
         fd = os.open(key, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _O_BINARY, 0o600)
         with os.fdopen(fd, "wb") as out:  # bytes: ssh rejects a key with CRLF
             out.write(ssh.normalize_key(remote.credential.secret).encode())
@@ -279,12 +290,6 @@ class GitSession:
             "ServerAliveInterval=15",
             "ServerAliveCountMax=4",
         ]
-        program = "ssh"
-        if IS_WINDOWS:
-            git_ssh = windows_tool(*GIT_SSH)
-            if git_ssh is None:
-                raise GitError(ErrorCode.INTERNAL_ERROR, "Git for Windows' ssh is missing")
-            program = git_ssh.as_posix()
         args = [program, "-F", "/dev/null", "-i", key.as_posix(), "-l", remote.credential.username]
         for option in options:
             args += ["-o", option]
@@ -297,7 +302,13 @@ class GitSession:
         names = PASSTHROUGH_ENV + (WINDOWS_PASSTHROUGH_ENV if IS_WINDOWS else ())
         env = {k: os.environ[k] for k in names if k in os.environ}
         if IS_WINDOWS:
-            env.update(TEMP=str(self.tmp), TMP=str(self.tmp), USERPROFILE=str(self.home))
+            # Git's sh and ssh look at TMPDIR too: none of them uses the host's.
+            env.update(
+                TEMP=str(self.tmp),
+                TMP=str(self.tmp),
+                TMPDIR=str(self.tmp),
+                USERPROFILE=str(self.home),
+            )
         env.update(
             HOME=str(self.home),
             LC_ALL="C",
@@ -356,6 +367,16 @@ class GitSession:
         POSIX, a Job Object on Windows (design §8.10, ADR-0026)."""
         if sys.platform == "win32":
             job = winjob.Job()
+
+            def end() -> None:
+                if not job.terminate():
+                    # Closing the only handle ends the job all the same (kill on close).
+                    log.warning("TerminateJobObject refused; closing the job instead")
+                    job.close()
+                    with contextlib.suppress(OSError):  # and git itself, at the least
+                        proc.kill()
+
+            ender = _Ender(end, job.close)  # ready before git exists: nothing in between
             try:
                 proc = subprocess.Popen(
                     cmd,
@@ -366,16 +387,6 @@ class GitSession:
             except BaseException:
                 job.close()
                 raise
-
-            def end() -> None:
-                if not job.terminate():
-                    # Closing the only handle ends the job all the same (kill on close).
-                    log.warning("TerminateJobObject refused; closing the job instead")
-                    job.close()
-                    with contextlib.suppress(OSError):  # and git itself, at the least
-                        proc.kill()
-
-            ender = _Ender(end, job.close)
             try:
                 job.start(proc)
             except BaseException as exc:  # also Ctrl+C: never leave git suspended
@@ -460,6 +471,8 @@ class GitSession:
 
 
 _O_BINARY = getattr(os, "O_BINARY", 0)  # Windows: no newline translation
+# By full path: a bare name is looked up in the current directory first on Windows.
+ICACLS = os.path.join(os.environ.get("SYSTEMROOT", r"C:\Windows"), "System32", "icacls.exe")
 
 
 def _write_lf(path: Path, text: str) -> None:
@@ -472,7 +485,7 @@ def _restrict_to_owner(path: Path) -> None:
 
     Git's ssh does not need this to accept the key; it keeps other accounts out."""
     subprocess.run(
-        ["icacls", str(path), "/inheritance:r", "/grant:r", f"*{_current_sid()}:F"],
+        [ICACLS, str(path), "/inheritance:r", "/grant:r", f"*{_current_sid()}:F"],
         capture_output=True,
         check=True,
         timeout=30,

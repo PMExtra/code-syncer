@@ -91,7 +91,7 @@ def test_windows_needs_git_for_windows_2_48_with_its_ssh_req_nfr_01_adr_0025(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Windows caches use reftable, schannel checks IP names from cURL 8.11, and git
-    runs its own ssh and sh (ADR-0025): Git for Windows 2.48."""
+    runs its own ssh and sh (ADR-0025): Git for Windows 2.48, with git-lfs."""
     done = subprocess.CompletedProcess([], 0, stdout="git version 2.47.1.windows.1\n")
     monkeypatch.setattr(subprocess, "run", lambda *a, **k: done)
     assert "2.48 or later" in (git_version_problem(windows=True) or "")
@@ -103,6 +103,15 @@ def test_windows_needs_git_for_windows_2_48_with_its_ssh_req_nfr_01_adr_0025(
     assert git_version_problem(windows=True) is None
     present.discard(("usr", "bin", "ssh.exe"))
     assert "usr/bin/ssh.exe is missing" in (git_version_problem(windows=True) or "")
+    present.add(("usr", "bin", "ssh.exe"))
+
+    def no_lfs(args: list[str], **_: object) -> subprocess.CompletedProcess[str]:
+        if args[:2] == ["git", "lfs"]:
+            raise subprocess.CalledProcessError(1, args)
+        return done
+
+    monkeypatch.setattr(subprocess, "run", no_lfs)
+    assert "git-lfs is missing" in (git_version_problem(windows=True) or "")
 
 
 def test_argument_batches() -> None:

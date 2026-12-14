@@ -71,6 +71,7 @@ def test_files_for_ssh_and_git_have_lf_line_ends_and_load_req_srv_03_adr_0025(
         ssh_known_hosts=host.decode(),
     )
     control = Control(deadline=time.monotonic() + 60, cancel=threading.Event())
+    (tmp_path / "scratch").mkdir()  # the worker's to make (Scratch), not the session's
     session = GitSession(control, lambda _: None, [], scratch=tmp_path / "scratch")
     try:
         command = session._ssh_command(remote)
@@ -121,7 +122,7 @@ def test_windows_tls_and_environment_req_nfr_01_adr_0025(
     assert any(opt.startswith("http.sslCAInfo=") for opt in with_ca)
     assert env["SYSTEMROOT"] == "C:\\Windows"
     assert "APPDATA" not in env  # the host account's profile stays out
-    assert env["TEMP"] == env["TMP"] == str(session.tmp)
+    assert env["TEMP"] == env["TMP"] == env["TMPDIR"] == str(session.tmp)
     assert env["HOME"] == env["USERPROFILE"] == str(session.home)
 
 
@@ -168,6 +169,7 @@ def test_a_key_whose_access_cannot_be_restricted_is_removed_adr_0025(
 
     monkeypatch.setattr(git_module, "IS_WINDOWS", True)
     monkeypatch.setattr(git_module, "_restrict_to_owner", refuse)
+    monkeypatch.setattr(git_module, "windows_tool", lambda *_: Path("C:/Git/usr/bin/ssh.exe"))
     remote = _remote("ssh://git@example.com/x.git").model_copy(
         update={
             "credential": CredentialSpec(kind="ssh_key", username="git", secret="k"),
@@ -183,3 +185,14 @@ def test_a_key_whose_access_cannot_be_restricted_is_removed_adr_0025(
         assert not list(session.root.glob("ssh-key-*"))
     finally:
         session.close()
+
+
+def test_a_session_does_not_recreate_a_removed_scratch_directory_adr_0025(
+    tmp_path: Path,
+) -> None:
+    """The worker's directory lives as long as its lock (Scratch). Made again without
+    one, another worker starting up would take it for a crash's leftovers."""
+    control = Control(deadline=time.monotonic() + 60, cancel=threading.Event())
+    with pytest.raises(FileNotFoundError):
+        GitSession(control, lambda _: None, [], scratch=tmp_path / "gone")
+    assert not (tmp_path / "gone").exists()
