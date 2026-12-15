@@ -577,7 +577,8 @@ sequenceDiagram
   失败项不推送，其余项照常推送。
 - **找出引入对象的 ref**：只在失败时进行，不对每个 ref 遍历历史。一次
   `git log --raw -m --root`（同样以新 sha 与 `^排除集` 为范围，输出写入临时文件
-  逐行读取）找出新增这些 blob 的提交，再用一次 `git for-each-ref --contains=<提交>…` 找出能到达它们的 ref；
+  逐行读取）找出新增这些 blob 的提交，再用 `git for-each-ref --contains=<提交>…` 找出能到达它们的 ref
+  （按第 16 节的命令行长度上限分批）；
   指向非提交对象的 tag 单独检查。
 - **运行环境**：git-lfs 作为 `git lfs` 调用，使用与 Git 相同的隔离环境、`-c`
   选项与认证：HTTPS 凭据经 `git credential` 由 `GIT_ASKPASS` 提供，证书使用
@@ -1766,7 +1767,8 @@ docs/        需求、设计、ADR
   推送耗时减少约四分之一（`docs/perf/`）。`git push` 只能从命令行接收 ref，
   而 Windows 的整条命令行不超过 32767 个字符，因此批次同时受 ref 参数总长度
   限制：整条命令行（含 Git 路径、配置参数与远端地址）在 Windows 上不超过
-  30000 个字符，其他平台不超过 256 KiB。
+  30000 个字符，其他平台不超过 256 KiB。同一上限也用于其他从命令行接收大量参数的
+  Git 调用（`git lfs fetch` 的提交、`for-each-ref --contains`）。
   新增的逐 ref 处理 MUST 说明为什么不能批量。
 - **数据库按运行批量读写**：Ref 结果批量插入；避免在循环中逐条查询（N+1）；
   调度与领取相关的查询要有索引支撑。
