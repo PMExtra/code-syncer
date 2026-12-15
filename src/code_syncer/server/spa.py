@@ -10,6 +10,7 @@ from pathlib import Path
 
 from fastapi import FastAPI
 from fastapi.responses import FileResponse
+from starlette.middleware.gzip import GZipMiddleware
 from starlette.responses import Response
 from starlette.staticfiles import StaticFiles
 from starlette.types import Scope
@@ -17,6 +18,7 @@ from starlette.types import Scope
 from code_syncer.server.errors import not_found
 
 STATIC_DIR = Path(__file__).parent / "static"
+GZIP_MIN = 1024  # bytes; smaller files gain too little (design §15.1)
 # Paths that belong to the API and protocols: never answered with the interface.
 RESERVED = ("api", "worker", "hooks", "healthz", "assets")
 CSP = "; ".join(
@@ -59,7 +61,11 @@ def install(app: FastAPI, static_dir: Path = STATIC_DIR) -> bool:
         return False
     assets = static_dir / "assets"
     if assets.is_dir():
-        app.mount("/assets", _HashedAssets(directory=assets), name="assets")
+        # Only the built files are compressed: API responses may hold a CSRF token next
+        # to content an attacker can influence, which compression would let them guess
+        # (BREACH).
+        files = GZipMiddleware(_HashedAssets(directory=assets), minimum_size=GZIP_MIN)
+        app.mount("/assets", files, name="assets")
 
     @app.api_route("/{path:path}", methods=["GET", "HEAD"], include_in_schema=False)
     def page(path: str) -> FileResponse:

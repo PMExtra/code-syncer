@@ -53,6 +53,34 @@ def test_req_ui_01_api_and_protocol_paths_are_never_the_page(
         assert client.post("/t/alpha").status_code == 405  # the page is GET only
 
 
+def test_built_files_are_compressed_the_rest_is_not_req_ui_01(
+    settings: Settings, built: Path
+) -> None:
+    """Design §15.1: gzip for the built files only, never for the API (BREACH)."""
+    script = "console.log('a fairly long line of built code');\n" * 100
+    (built / "assets" / "chunk-9a8b7c.js").write_text(script)
+    gzip = {"Accept-Encoding": "gzip"}
+    with TestClient(create_app(settings, static_dir=built)) as client:
+        big = client.get("/assets/chunk-9a8b7c.js", headers=gzip)
+        assert big.status_code == 200 and big.text == script  # decoded by the client
+        assert big.headers["content-encoding"] == "gzip"
+        assert "accept-encoding" in big.headers["vary"].lower()  # for caches on the way
+        assert int(big.headers["content-length"]) < len(script) // 10
+        assert "immutable" in big.headers["cache-control"]
+        assert big.headers["x-content-type-options"] == "nosniff"
+        # Over 64 KiB a file is sent in chunks, each compressed on its way.
+        large_script = "".join(f"console.log({i});\n" for i in range(20000))
+        (built / "assets" / "vendor-1d2e3f.js").write_text(large_script)
+        large = client.get("/assets/vendor-1d2e3f.js", headers=gzip)
+        assert large.headers["content-encoding"] == "gzip" and large.text == large_script
+        small = client.get("/assets/index-3f2a1b.js", headers=gzip)
+        assert "content-encoding" not in small.headers
+        plain = client.get("/assets/chunk-9a8b7c.js", headers={"Accept-Encoding": "identity"})
+        assert "content-encoding" not in plain.headers and plain.text == script
+        for path in ("/", "/api/v1/me", "/healthz"):
+            assert "content-encoding" not in client.get(path, headers=gzip).headers, path
+
+
 def test_without_a_build_there_is_no_page(settings: Settings, tmp_path: Path) -> None:
     with TestClient(create_app(settings, static_dir=tmp_path / "none")) as client:
         assert client.get("/").status_code == 404
