@@ -313,7 +313,7 @@ def _walk_queue(
                         raise  # see claim()
                     log.exception("cannot claim run %s; failing it", candidate.run_id)
                     db.rollback()
-                    _fail_unclaimable(db, candidate.run_id, exc, settings)
+                    _fail_unclaimable(db, candidate.run_id, candidate.job_id, exc, settings)
                     continue
                 if spec is not None:
                     specs.append(spec)
@@ -547,7 +547,7 @@ def _claim_one(
             return None
         denied = fresh.violations(*resolved)
         if denied:
-            _deny(db, candidate.run_id, denied, settings)
+            _deny(db, candidate.run_id, candidate.job_id, denied, settings)
             return None
         if not covers(worker, resolved[2]):
             return None
@@ -577,15 +577,9 @@ def _claim_one(
     run = db.get(Run, candidate.run_id, populate_existing=True)
     if run is None:
         raise RuntimeError(f"run {candidate.run_id} vanished while being claimed")
-    try:
-        spec = _build_spec(db, run, job, revision, servers, token, settings, vault)
-    except Exception as exc:
-        if database_trouble(exc):
-            raise  # the database, not this run: the rollback leaves it queued
-        log.exception("cannot build run spec for %s", run.id)
-        complete(db, run, [], ErrorCode.INTERNAL_ERROR, f"cannot build run spec: {exc}", settings)
-        db.commit()
-        return None
+    # Raises if the spec cannot be built: the caller rolls the claim back and ends the
+    # run as unclaimable, the job locked before the run (design §9.3).
+    spec = _build_spec(db, run, job, revision, servers, token, settings, vault)
     db.commit()
     return spec
 
@@ -601,8 +595,26 @@ def covers(worker: Worker, servers: dict[str, _ServerRow]) -> bool:
     return worker.all_zones or {s.zone_id for s in servers.values()} <= set(worker.zones)
 
 
-def _deny(db: Session, run_id: str, denied: list[Violation], settings: Settings) -> None:
+def _lock_job(db: Session, job_id: str) -> None:
+    """Lock a job row, with a write that changes nothing (see ``_lock_run``).
+
+    Ending a queued run during a claim takes the job before the run, as saving,
+    disabling or deleting the job does (it updates the job, then cancels its queued
+    runs); the other order deadlocks with them on PostgreSQL (design §9.3).
+    """
+    db.execute(
+        update(SyncJob)
+        .where(SyncJob.id == job_id)
+        .values(version=SyncJob.version, updated_at=SyncJob.updated_at)  # not onupdate
+        .execution_options(synchronize_session=False)
+    )
+
+
+def _deny(
+    db: Session, run_id: str, job_id: str, denied: list[Violation], settings: Settings
+) -> None:
     """End a queued run whose revision the access or flow policy forbids (ADR-0010)."""
+    _lock_job(db, job_id)
     if not _lock_run(db, run_id, Run.status == RunStatus.QUEUED):
         db.rollback()  # claimed, canceled or finished meanwhile: not ours to end
         return
@@ -615,10 +627,13 @@ def _deny(db: Session, run_id: str, denied: list[Violation], settings: Settings)
     db.commit()
 
 
-def _fail_unclaimable(db: Session, run_id: str, exc: Exception, settings: Settings) -> None:
+def _fail_unclaimable(
+    db: Session, run_id: str, job_id: str, exc: Exception, settings: Settings
+) -> None:
     """End a queued run that made claiming fail, so it stops blocking the queue."""
     message = redact(f"cannot claim run: {type(exc).__name__}: {exc}")
     try:
+        _lock_job(db, job_id)
         if not _lock_run(db, run_id, Run.status == RunStatus.QUEUED):
             db.rollback()  # claimed, canceled or finished meanwhile: not ours to end
             return

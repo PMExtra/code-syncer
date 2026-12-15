@@ -6,7 +6,9 @@ Covers the M1 leftovers fixed in M2 slice S1. Every test here also runs on Postg
 
 from __future__ import annotations
 
+import logging
 import threading
+import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
@@ -407,3 +409,66 @@ def test_dry_run_leaves_the_source_fingerprint_alone(platform: Platform, zones: 
     with platform.app.state.sessionmaker() as db:
         job = db.get(SyncJob, job_id)
         assert job is not None and job.source_fingerprint is not None
+
+
+@pytest.mark.parametrize("end", ["deny", "unclaimable"])
+def test_ending_a_queued_run_waits_for_a_job_save_req_exe_01(
+    platform: Platform, zones: Zones, end: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Design §9.3: claiming ends a queued run (policy denial, or a run that breaks
+    claiming) by locking the job before the run, as saving, disabling or deleting the
+    job does; the other order deadlocks with them on PostgreSQL."""
+    job_id = zones.job("j")
+    run_id = zones.sync(job_id)
+    errors: list[BaseException] = []
+    settings = platform.settings
+
+    def end_run() -> None:
+        try:
+            with platform.app.state.sessionmaker() as db:
+                if end == "deny":
+                    run_service._deny(db, run_id, job_id, [], settings)
+                else:  # catches what goes wrong and logs it: see caplog below
+                    run_service._fail_unclaimable(db, run_id, job_id, KeyError("x"), settings)
+        except BaseException as exc:
+            errors.append(exc)
+
+    with platform.app.state.sessionmaker() as saving:  # disabling the job, say
+        job = saving.get(SyncJob, job_id)
+        assert job is not None
+        job.version += 1
+        saving.flush()  # the job row is locked now
+        ending = threading.Thread(target=end_run)
+        ending.start()
+        try:
+            time.sleep(1)  # until it waits for a lock
+            run_service.cancel_queued_runs(saving, job, "job disabled")
+            saving.commit()
+        finally:
+            saving.rollback()
+            ending.join(timeout=30)
+    assert not ending.is_alive() and not errors, errors
+    assert [r.getMessage() for r in caplog.records if r.levelno >= logging.ERROR] == []
+    assert _status(platform)[run_id] == ("canceled", ErrorCode.CANCELED)
+
+
+def test_run_whose_spec_cannot_be_built_is_failed_req_exe_01(
+    platform: Platform, zones: Zones, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Design §9.3: the claim is rolled back and the run ended as unclaimable, the job
+    locked before the run; the queue moves on."""
+    broken_job, good_job = zones.job("broken"), zones.job("good")
+    broken, good = zones.sync(broken_job), zones.sync(good_job)
+    build_spec = run_service._build_spec
+
+    def broken_spec(db: Any, run: Run, *rest: Any) -> RunSpec:
+        if run.id == broken:
+            raise ValueError("no spec for you")
+        return build_spec(db, run, *rest)
+
+    monkeypatch.setattr(run_service, "_build_spec", broken_spec)
+    assert [s.run_id for s in platform.agent.client.claim(2)] == [good]
+    assert _status(platform)[broken] == ("failed", ErrorCode.INTERNAL_ERROR)
+    detail = platform.api.get(platform.t(f"/runs/{broken}"))
+    assert detail["error_message"] == "cannot claim run: ValueError: no spec for you"
+    assert detail["worker_id"] is None  # the claim was rolled back
