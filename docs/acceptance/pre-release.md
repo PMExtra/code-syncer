@@ -35,8 +35,10 @@
 
 Windows 适配已验收，结果见 [Windows 适配验收记录](./windows.md)。尚未验证的：
 
-- **最低支持版本**：在 Windows 10 与 Windows Server 2019 的虚拟机上运行冒烟
-  测试（`packaging/smoke-windows.ps1`），并完成一次真实同步。
+- **最低支持版本**：Windows Server 2019 上的冒烟测试已通过（验收记录第 1、5 节），
+  还需在其上完成一次真实同步；Windows 10 上运行冒烟测试
+  （`packaging/smoke-windows.ps1`，在虚拟机中用 `packaging/smoke-vmware.sh`）并完成
+  一次真实同步。
 - **未提升权限的控制台**：在安装后的主机上以普通用户运行，得到以管理员身份运行
   的指引（技术设计第 18.5 节）。
 - **服务停止时上报被中断的运行**：运行执行期间停止服务（Shawl 发送 Ctrl+C），

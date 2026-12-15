@@ -15,6 +15,7 @@
 | 开发与自动化测试 | Windows 11 x86_64（26300），Python 3.15.3，Git for Windows 2.56.1 |
 | Git for Windows 的下限 | 便携版 2.45.2、2.47.1、2.48.1 运行全部测试 |
 | 安装与服务 | 断网的 Windows Sandbox（Windows 11 26100），Python 3.15.3 与 Git for Windows 2.56.1.2 的离线安装程序 |
+| 最低服务器版本 | VMware 虚拟机中的 Windows Server 2019（17763），联网；冒烟测试由 `packaging/smoke-vmware.sh` 执行：从只有系统的快照完整运行（安装 Python 3.15.3 与 Git for Windows 2.56.1.2），以及在已装好两者的快照上以 `-SkipDeps` 运行 |
 | PostgreSQL | WSL（Debian）中 Docker 的 `postgres:18-alpine` |
 | SSH 测试的服务端 | WSL 中的 `sshd`（技术设计第 16.1 节） |
 | Linux 回归 | WSL（Debian），SQLite 与 PostgreSQL |
@@ -68,8 +69,9 @@ Git for Windows 2.45.2 上 66 个测试失败（schannel 对配置了 CA、以 I
 
 ## 5. 未验证的部分
 
-- **最低支持版本**：只在 Windows 11（26100、26300）上测试过，Windows 10 与
-  Windows Server 2019 没有实测。
+- **最低支持版本**：Windows Server 2019（17763）上冒烟测试全部通过（完整运行
+  24 项，含缺少 Python 或 Git 时的拒绝；`-SkipDeps` 23 项），但没有完成真实同步；
+  Windows 10 没有实测。
 - **服务停止时上报被中断的运行**：控制台中 Ctrl+C 与 Ctrl+Break 的路径有自动化
   测试，服务停止由 Shawl 发送 Ctrl+C，冒烟测试只验证了停止顺序，没有在执行中的
   运行。
