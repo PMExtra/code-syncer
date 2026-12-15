@@ -7,7 +7,8 @@ Run inside the sandbox as its administrator (smoke-windows.wsb does this), with 
 folder holding the package zip and the offline installers of Python and Git for
 Windows. Checks, in order: refusal without Python, refusal of a Worker without Git,
 installation with the service, ACLs, service start, /healthz, the built-in Worker,
-stop through Shawl's Ctrl+C, a repeated install and the refusal to downgrade.
+stop through Shawl's Ctrl+C, a database the service cannot write and its repair
+(design 18.5), a repeated install and the refusal to downgrade.
 Writes smoke-windows.log next to the package and ends with "SMOKE OK" or "SMOKE FAILED".
 
 .PARAMETER Shared
@@ -131,9 +132,68 @@ try {
     Check 'the built-in worker stopped before the Server' ($workerStopped -ge 0 -and $serverStopped -gt $workerStopped) (& $shown $log)
     Check 'no traceback in the service log' ($log -notmatch 'Traceback') (& $shown $log)
 
+    # Switching between service and console (design 18.5): a database the service
+    # account cannot write is named with the repair command, which then fixes it.
+    $db = 'C:\ProgramData\code-syncer\data\code-syncer.db'
+    icacls.exe $db /inheritance:r /grant:r 'BUILTIN\Administrators:F' 'NT AUTHORITY\SYSTEM:F' | Out-Null
+    Start-Service code-syncer  # Shawl keeps running and restarts the failing command
+    foreach ($i in 1..30) { if ((& $readLog) -match 'repair-permissions') { break }; Start-Sleep 1 }
+    Stop-Service code-syncer
+    $log = & $readLog
+    # Shawl quotes the command's lines, doubling the backslashes of the path.
+    Check 'the service names a database it cannot write, with the repair command' `
+        ($log -match 'code-syncer\.db \(needs write' -and $log -match 'repair-permissions') (& $shown $log)
+    $ErrorActionPreference = 'Continue'  # its output on stderr is not a failure here
+    $repair = & $exe repair-permissions --config 'C:\ProgramData\code-syncer\config.yaml' --yes 2>&1
+    $ErrorActionPreference = 'Stop'
+    Check 'repair-permissions repairs it' ($LASTEXITCODE -eq 0) $repair
+    # Its reset drops install.ps1's grants: it must put them back itself.
+    $dataAcl = (icacls.exe 'C:\ProgramData\code-syncer\data') -join "`n"
+    Check 'ACLs right after the repair' ((& $aclCheck) -and $dataAcl -match 'NT SERVICE\\code-syncer:\(OI\)\(CI\)\(M\)') $dataAcl
+    Start-Service code-syncer
+    $health = $null
+    foreach ($i in 1..60) {
+        try { $health = Invoke-RestMethod -Uri 'http://127.0.0.1:8080/healthz' -TimeoutSec 2; break } catch { Start-Sleep 1 }
+    }
+    Check 'the service starts after the repair' ($null -ne $health -and $health.status -eq 'ok') (& $shown (& $readLog))
+
+    # Recovery: Shawl starts the command again after it dies (--restart-delay 5000).
+    # The interpreters only: Shawl's own command line names the command too.
+    $ours = { @(Get-CimInstance Win32_Process -Filter "Name='python.exe'" | Where-Object { $_.CommandLine -match 'code_syncer all-in-one' }) }
+    $before = & $ours
+    $before | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+    Start-Sleep 2
+    $health = $null
+    foreach ($i in 1..60) {
+        try { $health = Invoke-RestMethod -Uri 'http://127.0.0.1:8080/healthz' -TimeoutSec 2; break } catch { Start-Sleep 1 }
+    }
+    $after = & $ours
+    $restarted = $before.Count -gt 0 -and $after.Count -gt 0 -and
+        -not ($after.ProcessId | Where-Object { $before.ProcessId -contains $_ })
+    Check 'Shawl starts the service command again after it is killed' ($restarted -and $null -ne $health) ($before + $after)
+    Stop-Service code-syncer  # reinstalling the running version is refused
+
     $result = & $ps -Arguments @()
     Check 'a repeated install works' ($LASTEXITCODE -eq 0) $result
     Check 'ACLs still right after it' (& $aclCheck) (icacls.exe 'C:\ProgramData\code-syncer')
+
+    # Upgrade while the service runs: install the next version, then restart it.
+    Start-Service code-syncer
+    $old = [version](Get-Content (Join-Path $package.FullName 'VERSION') -Raw).Trim()
+    $next = '{0}.{1}.{2}' -f $old.Major, $old.Minor, ($old.Build + 1)
+    $upgrade = Join-Path $work 'upgrade'
+    Copy-Item $package.FullName $upgrade -Recurse
+    Set-Content -Path (Join-Path $upgrade 'VERSION') -Value $next -Encoding ascii
+    $result = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $upgrade 'install.ps1') 2>&1
+    Check "installs $next while the service runs" ($LASTEXITCODE -eq 0) $result
+    Restart-Service code-syncer
+    $health = $null
+    foreach ($i in 1..60) {
+        try { $health = Invoke-RestMethod -Uri 'http://127.0.0.1:8080/healthz' -TimeoutSec 2; break } catch { Start-Sleep 1 }
+    }
+    $target = (Get-Item 'C:\Program Files\code-syncer\current').Target
+    Check "after a restart the service runs $next" ($null -ne $health -and "$target" -match [regex]::Escape("releases\$next")) $target
+    Stop-Service code-syncer
     $versionFile = Join-Path $package.FullName 'VERSION'
     Set-Content -Path $versionFile -Value '0.0.1' -Encoding ascii
     $result = & $ps -Arguments @()
