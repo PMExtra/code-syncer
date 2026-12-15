@@ -1968,6 +1968,8 @@ Linux 的构建环境中与 Linux 安装包一同构建（版本与哈希同样�
   安装程序选择"Install for all users"；也可用 `-Python` 指定）；运行 Worker（含
   一体化）时需要 Git for Windows ≥ 2.48 x86_64，含 git-lfs：`worker` 角色与
   `-Service worker|all-in-one` 时缺少即拒绝，`server` 角色只提示。
+  断网主机上，python.org 安装程序的每个 MSI 要等约两分钟（Windows 检查签名证书
+  是否吊销，联网失败后才继续），只选需要的组件可以缩短安装时间。
 - `install.ps1`（管理员运行，兼容 Windows PowerShell 5.1，可重复执行；以
   `-InstallRoot` 与 `-DataRoot` 指定目录且不注册服务时可不提升权限试装，此时
   安装者自己保留访问权限）：

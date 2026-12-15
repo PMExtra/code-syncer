@@ -1,6 +1,6 @@
 # ADR-0027 Windows 交付：离线安装包、可选服务与文件保护
 
-- 状态：提议（w6 实测后定稿）
+- 状态：已接受
 - 日期：2026-12-14
 
 ## 背景
@@ -28,9 +28,9 @@ Windows 是目标平台，Server、Worker 与一体化都要支持，MUST 能完
 - **主机提供 Python 与 Git**：
   - Python 3.15 x86_64（CPython，标准构建），为所有用户安装在服务账户可读的
     位置。安装脚本拒绝用户目录下的安装（含 Microsoft Store 版本），因为服务
-    账户无法读取。安装指引是 python.org 安装程序选择"Install for all users"，
-    或以 `-Python` 指定解释器；python.org 当前的安装途径是否都能满足，在沙盒
-    中确认。
+    账户无法读取。安装指引是 python.org 安装程序选择"Install for all users"
+    （已在沙盒中断网实测），或以 `-Python` 指定解释器；Python 安装管理器默认
+    按用户安装，会被拒绝。
   - 运行 Worker（含一体化）时需要 Git for Windows ≥ 2.48 x86_64，含 git-lfs：
     `worker` 角色、`-Service worker` 与 `-Service all-in-one` 时检查不通过即拒绝；
     `server` 角色没有 Git 时只提示一体化需要它。

@@ -2,8 +2,8 @@
 
 - 日期：2026-12-14
 - 读者：在 Windows 环境中接手适配工作的新会话。
-- 状态：w0 至 w5 已完成；w6 已在宿主机上试装验证，服务与冒烟测试等待 Windows
-  Sandbox（合入情况见第 1 节）。Windows 适配验收后删除本文件。
+- 状态：w0 至 w6 已完成（合入情况见第 1 节），下一步是 w7 验收。Windows 适配
+  验收后删除本文件。
 
 上一个会话在 macOS 上的容器里工作，它的会话记忆不会带到新环境，因此本文件
 同时记录了用户确认过的决定与工作流程。动手之前先读完本文件与 `AGENTS.md`。
@@ -14,11 +14,8 @@
   `main` 上，结论不能修改，只能用新的 ADR 取代。
 - w0 至 w3 作为一组合入 `main`（合入前在分支 `windows/w3-cancel-stop` 上），
   包括 `REQ-NFR-01`、设计第 8.10、18.4 节、`ADR-0025` 与 `ADR-0026`（已接受）以及 w2a、w2、w3 的代码。
-  交付的 ADR（草稿编号 `ADR-0027`，状态"提议"）留在分支
-  `windows/w6-delivery-adr` 上，w6 实测后定稿再合入，期间可以直接修改。
-  评审已指出、留给 w6 修改的：默认的数据与缓存目录（而非安装目录）不含空白；
-  `role` 文件及其访问控制；`install.ps1` 同样拒绝仍有主密钥的 `worker` 主机、
-  与记录不符的角色参数和无效的角色记录。
+  w4、w5 随后合入（`7cb89fc`）。w6（安装包、`install.ps1`、冒烟测试与
+  `ADR-0027`）在分支 `windows/w6-packaging` 上，经 Fable 评审后合入。
 - M3 结束时代码与测试只在 Linux 上运行过：SQLite 与 PostgreSQL 各 383 个测试
   通过，Web 界面测试 69 个通过。w0 在 Windows 上实测后，第 7 节中关于
   Windows 行为的判断已部分复现，未注明实测的仍只来自阅读代码。
@@ -229,9 +226,11 @@ w0 在 Windows 11（x86_64，Git for Windows 2.56.1）上实测，上面各项�
   冒烟测试（`smoke-windows.ps1`、`.wsb`）。在宿主机上以不提升权限的试装模式
   （`-InstallRoot`/`-DataRoot`，复制到 `E:\cs-test` 的 Python）实测：拒绝用户
   目录下的 Python、离线安装、启动器、配置与主密钥、重复安装、拒绝降级与角色
-  冲突、访问控制列表、启动与 Ctrl+Break 停止。未实测：以管理员安装到默认目录、
-  注册与停止服务、虚拟服务账户的访问（需要 Windows Sandbox，用户重启后可用，
-  并需提供 Python 3.15 与 Git for Windows 的离线安装程序）。`build.sh` 已在 WSL
+  冲突、访问控制列表、启动与 Ctrl+Break 停止。断网的 Windows Sandbox 中
+  （Python 3.15.3、Git for Windows 2.56.1.2 的离线安装程序）冒烟测试全部通过：
+  以管理员安装到默认目录、注册服务、虚拟服务账户、`/healthz`、登录与改密码、
+  内置 Worker 上线、停止顺序、重复安装与拒绝降级。`ADR-0027` 因此接受。
+  `build.sh` 已在 WSL
   中完整运行（装了 Node.js 20、npm 与 zstd，`ARCHS=x86_64`）：Linux 包中没有
   Windows 的文件，Windows zip 含 33 个 wheel（含 `tzdata`）与 Shawl，两次构建的
   zip 哈希相同；用这个 zip 在宿主机上试装、启动、打开 Web 界面并停止，均正常。
@@ -266,8 +265,8 @@ w2 留下、需要另行实测的：
 
 - Git for Windows 的下限：用户同意后已用 2.45.2、2.47.1、2.48.1 的便携版实测，
   定为 2.48（见第 2 节第 14 条）。
-- dubious ownership：需要缓存目录属主与运行账户不同，在 w6 的沙盒中用服务
-  账户实测。
+- dubious ownership：w6 在沙盒中以虚拟服务账户实测，管理员创建的仓库被拒绝；
+  改为对 Git 运行所在的目录传 `-c safe.directory`（设计第 8.6 节）。
 - Windows 上的 SSH 只验证了命令行与私钥（两个 ssh-keygen 都能加载），没有端到端
   连接过 sshd（w5）。
 - `WorkerAgent._run_forever` 中提交任务时按下 Ctrl+C，`_active` 可能被减两次
