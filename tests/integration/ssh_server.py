@@ -124,7 +124,9 @@ def running_sshd(tmp: Path) -> Iterator[SshServer]:
 
 def _local_sshd(tmp: Path) -> Iterator[SshServer]:
     if sys.platform != "win32" and os.geteuid() == 0:
-        Path("/run/sshd").mkdir(exist_ok=True)  # sshd's privilege separation directory
+        # sshd's privilege separation directory: it refuses a group- or world-writable one
+        Path("/run/sshd").mkdir(exist_ok=True)
+        Path("/run/sshd").chmod(0o755)
     _client_keys(tmp)
     _keygen(tmp / "host")
     port = _free_port()
@@ -148,7 +150,9 @@ def _local_sshd(tmp: Path) -> Iterator[SshServer]:
 # Run in WSL: the host key must live on a Linux file system (sshd refuses one that
 # /mnt shows as readable by all), so it is made there and its public half copied out.
 WSL_SCRIPT = r"""set -e
-if [ "$(id -u)" = 0 ]; then mkdir -p /run/sshd; fi  # privilege separation, as root
+# sshd's privilege separation directory, as root: sshd refuses a group- or world-writable
+# one, and WSL1 may run with umask 000 (chmod also mends one an earlier run left so)
+if [ "$(id -u)" = 0 ]; then mkdir -p /run/sshd && chmod 755 /run/sshd; fi
 d=$(mktemp -d /tmp/code-syncer-sshd-XXXXXX)
 ssh-keygen -q -t ed25519 -N "" -f "$d/host"
 cp "$d/host.pub" "$1/host.pub"
