@@ -2004,14 +2004,22 @@ Linux 的构建环境中与 Linux 安装包一同构建（版本与哈希同样�
   （运行中的服务占用着该版本的文件），带 `-Service` 重新注册前先停止同名服务。不支持降级，旧版本目录不自动删除。虚拟环境中
   pip 生成的启动器指向安装时的临时目录，安装脚本删除它们，只留解释器。
   主机上的 Python 被卸载或换成其他次版本时，重新运行安装脚本。
-- 验证：`packaging/smoke-windows.ps1` 在断网的 Windows Sandbox 中（`smoke-windows.wsb`）
-  检查：缺少 Python 或 Git 时拒绝安装并给出指引；带 `-Service all-in-one` 安装后
+- 验证：冒烟测试 `packaging/smoke-windows.ps1` 以管理员身份在干净的 Windows 上
+  检查：缺少 Python 或 Git 时拒绝安装并给出指引（`-SkipDeps` 时跳过）；带 `-Service all-in-one` 安装后
   服务以虚拟服务账户、手动启动、经 `current` 运行，访问控制列表正确，
   `bin\code-syncer.exe` 可运行；启动服务后 `/healthz`、初始管理员登录、内置 Worker
   上线；停止服务时内置 Worker 先于 Server 停止，日志中没有异常；服务账户无法写入
   数据库时启动失败并给出修复命令，修复后服务正常启动（第 18.5 节）；服务进程被
   结束后由 Shawl 重新启动；服务运行时安装下一版本，重启服务后运行新版本；重复
   安装后访问控制列表不变，降级被拒绝。
+  运行环境：
+  - 发布前：在断网的沙盒中完整运行，从安装 Python 与 Git 开始。
+  - 开发期间：可用联网的沙盒（`smoke-windows-online.wsb`）。断网时 python.org
+    安装程序的每个 MSI 都要等约两分钟，联网后几秒即可。
+  - 已装好 Python 3.15 与 Git 的环境（如虚拟机快照）：以 `-SkipDeps` 运行，跳过
+    缺少依赖时的拒绝检查与依赖安装，改为确认两者已可用，其余检查不变。
+    `packaging/smoke-vmware.sh` 在 VMware Workstation 的虚拟机中执行：恢复快照、
+    复制安装包、以虚拟机的管理员运行冒烟测试、取回日志并关机。
 
 ### 18.5 运行方式切换与访问权限
 
