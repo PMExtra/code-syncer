@@ -9,7 +9,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from tests.integration.processes import Proc, free_port
+from tests.integration.ports import free_port
+from tests.integration.processes import Proc
 
 
 def test_worker_stops_cleanly_on_sigterm_req_nfr_02(tmp_path: Path) -> None:

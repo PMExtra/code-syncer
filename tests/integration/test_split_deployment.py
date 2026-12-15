@@ -15,7 +15,8 @@ from pathlib import Path
 import pytest
 
 from tests.integration.git_server import GitHttpServer, make_tls_material
-from tests.integration.processes import AdminHttp, Proc, free_port
+from tests.integration.ports import free_port
+from tests.integration.processes import AdminHttp, Proc
 
 BRANCHES = 2000
 TAGS = 1000

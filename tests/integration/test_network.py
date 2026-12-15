@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import socket
 import threading
 import time
 from collections.abc import Iterator
@@ -25,6 +24,7 @@ from code_syncer.server.net import ServerUrl, parse_networks
 from code_syncer.worker.client import WorkerClient
 from code_syncer.worker.tls import builtin_pinned, worker_tls
 from tests.integration.git_server import make_tls_material
+from tests.integration.ports import free_port
 
 PUBLIC = "https://sync.example.com"
 PROXY = ("127.0.0.1", 40000)
@@ -102,13 +102,6 @@ def test_plain_http_cookie_and_no_hsts(settings: Settings) -> None:
 # ---- native TLS end to end ------------------------------------------------
 
 
-def _free_port() -> int:
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        port: int = sock.getsockname()[1]
-        return port
-
-
 @pytest.fixture
 def tls_server(
     settings: Settings, tmp_path: Path
@@ -116,7 +109,7 @@ def tls_server(
     ca_pem, cert, key = make_tls_material(tmp_path)
     ca_file = tmp_path / "ca.pem"
     ca_file.write_text(ca_pem)
-    port = _free_port()
+    port = free_port()
     base = f"https://127.0.0.1:{port}"
     app = create_app(
         replace(settings, tls_cert=cert, tls_key=key, server_url=ServerUrl.parse(base))

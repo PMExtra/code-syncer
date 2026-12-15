@@ -22,6 +22,8 @@ from pathlib import Path
 
 import pytest
 
+from tests.integration.ports import free_port
+
 SSHD = shutil.which("sshd") or "/usr/sbin/sshd"
 WSL = shutil.which("wsl.exe") if sys.platform == "win32" else None
 
@@ -43,12 +45,6 @@ class SshServer:
 
 def _keygen(path: Path) -> None:
     subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(path)], check=True)
-
-
-def _free_port() -> int:
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        return int(sock.getsockname()[1])
 
 
 def _client_keys(tmp: Path) -> None:
@@ -129,7 +125,7 @@ def _local_sshd(tmp: Path) -> Iterator[SshServer]:
         Path("/run/sshd").chmod(0o755)
     _client_keys(tmp)
     _keygen(tmp / "host")
-    port = _free_port()
+    port = free_port()
     config = tmp / "sshd_config"
     config.write_text(_config(port, str(tmp / "host"), str(tmp / "authorized_keys")))
     proc = subprocess.Popen(
@@ -218,7 +214,7 @@ def _wsl_path(path: Path) -> str:
 def _wsl_sshd(tmp: Path) -> Iterator[SshServer]:
     assert WSL is not None
     _client_keys(tmp)
-    port = _free_port()
+    port = free_port()
     # Without the lines that name files: the script adds them for its own directory.
     (tmp / "sshd_config.in").write_bytes(
         "\n".join(

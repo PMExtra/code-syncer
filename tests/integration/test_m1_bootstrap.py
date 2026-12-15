@@ -11,7 +11,8 @@ import pytest
 from code_syncer.server.bootstrap import reset_password
 from tests.integration.conftest import Api, Platform, register_git_server, remote
 from tests.integration.git_server import GitHttpServer
-from tests.integration.processes import AdminHttp, Proc, free_port
+from tests.integration.ports import free_port
+from tests.integration.processes import AdminHttp, Proc
 
 
 @pytest.fixture

@@ -82,9 +82,12 @@ UID 与 GID（如上，默认均为 1000），否则 Git 会拒绝该仓库，�
 
 ```sh
 uv sync
-uv run pytest
+uv run pytest -n auto
 uv run ruff check src tests && uv run mypy
 ```
+
+`-n auto` 按 CPU 数分进程并行运行（pytest-xdist），也适用于下面的 PostgreSQL。
+只跑少量测试，或需要 `-s`、`--pdb` 调试时去掉该参数，按顺序运行。
 
 数据库相关测试默认使用 SQLite。设置 `TEST_DATABASE_URL` 后改用 PostgreSQL，
 每个测试会在该实例上新建并删除一个独立数据库：

@@ -6,7 +6,6 @@ import os
 import queue
 import re
 import signal
-import socket
 import ssl
 import subprocess
 import sys
@@ -19,12 +18,6 @@ import httpx
 
 from tests.integration.conftest import TOKEN
 from tests.integration.git_server import GitHttpServer
-
-
-def free_port() -> int:
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return int(s.getsockname()[1])
 
 
 class Proc:

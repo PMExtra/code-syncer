@@ -28,6 +28,7 @@ postgres = [
 [dependency-groups]
 dev = [
     "pytest>=9.2",
+    "pytest-xdist>=3.8",
     "ruff>=0.17.7",
     "mypy>=2.4",
     "types-pyyaml>=6.0.12.20261122",
@@ -72,6 +73,9 @@ ignore_missing_imports = true
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-ra"
+markers = [
+    "production_password_hash: keep the production Argon2id parameters (design §16.1)",
+]
 filterwarnings = [
     "error",
     # Third-party deprecations outside our control.
