@@ -8,8 +8,10 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from code_syncer.core.redact import redact
-from code_syncer.worker.git import GitSession, arg_batches
+from code_syncer.worker.git import COMMAND_BUDGET, GitSession, arg_batches
 
+# The refs the cache keeps (the executor's namespaces are below it).
+NS = "refs/code-syncer/"
 # git-lfs never treats a blob this large as a pointer (BlobSizeCutoff).
 POINTER_MAX = 1024
 # The version values git-lfs accepts (lfs/pointer.go, v1Aliases).
@@ -153,7 +155,8 @@ class LfsScanner:
         """Which of ``new`` bring any of ``blobs`` into the target's history.
 
         Instead of a walk per ref: one walk over all of them finds the commits that add
-        the blobs, then one ``for-each-ref --contains`` finds the tips that reach them.
+        the blobs, then ``for-each-ref --contains`` (in batches under the command line
+        limit) finds the tips that reach them.
         """
         if not blobs or not new:
             return set()
@@ -190,8 +193,9 @@ class LfsScanner:
         if commits:
             base = ["for-each-ref", "--format=%(objectname)"]
             args = [f"--contains={c}" for c in sorted(commits)]
-            for batch in arg_batches(args, 100_000):
-                out = self.git.run([*base, *batch, "refs/code-syncer/"], cwd=self.repo).stdout
+            fixed = sum(len(a) + 3 for a in self.git.command([*base, NS], cwd=self.repo))
+            for batch in arg_batches(args, max(COMMAND_BUDGET - fixed, 1)):
+                out = self.git.run([*base, *batch, NS], cwd=self.repo).stdout
                 hit.update(out.split())
         # A tip that is not a commit (a tag of a tree or blob) has no commits to contain.
         tips = self.git.run(

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import hashlib
 import logging
-import os
 from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -29,6 +28,7 @@ from code_syncer.core.protocol import (
 from code_syncer.core.refs import is_valid_ref_name
 from code_syncer.core.rules import Rule, make_rule
 from code_syncer.worker.git import (
+    COMMAND_BUDGET,
     IS_WINDOWS,
     Canceled,
     GitError,
@@ -43,9 +43,8 @@ log = logging.getLogger(__name__)
 
 SOURCE_NS = "refs/code-syncer/source/"
 PUSH_BATCH = 500  # refs per push: fewer pushes vs. argv size and blast radius (design §16)
-# Characters of a push command line. git push takes refs only on its command line, and
-# Windows caps a whole command line at 32767 characters (design §16).
-PUSH_COMMAND_BUDGET = 30_000 if os.name == "nt" else 256_000
+# git push takes refs only on its command line (design §16).
+PUSH_COMMAND_BUDGET = COMMAND_BUDGET
 CACHE_INIT_OPTIONS = ["--ref-format=reftable"] if IS_WINDOWS else []
 CACHE_FORMAT_CHECK = ["--show-ref-format"] if IS_WINDOWS else []  # git 2.45+
 CACHE_EXPECTED = ["true", "reftable"] if IS_WINDOWS else ["true"]

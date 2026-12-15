@@ -12,6 +12,7 @@ from pathlib import Path
 import pytest
 
 import code_syncer.worker.git as git_module
+import code_syncer.worker.lfs as lfs_module
 from code_syncer.worker.git import (
     IS_WINDOWS,
     Canceled,
@@ -21,7 +22,7 @@ from code_syncer.worker.git import (
     arg_batches,
     git_version_problem,
 )
-from code_syncer.worker.lfs import LfsObject, failed_objects, parse_pointer
+from code_syncer.worker.lfs import LfsObject, LfsScanner, failed_objects, parse_pointer
 
 OID = "4d7a214614ab2935c943f9e0ff69d22eadbb8f32b1258daaa5e2ca24d17e2393"
 POINTER = f"version https://git-lfs.github.com/spec/v1\noid sha256:{OID}\nsize 12345\n"
@@ -118,6 +119,61 @@ def test_argument_batches() -> None:
     assert arg_batches([], 100) == []
     assert arg_batches(["a" * 10] * 5, 30) == [["a" * 10, "a" * 10]] * 2 + [["a" * 10]]
     assert arg_batches(["a" * 50], 10) == [["a" * 50]]  # one oversized argument alone
+
+
+def test_refs_bringing_lfs_objects_are_found_in_batches_req_exe_05(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """for-each-ref --contains takes a commit per argument: on Windows its command line
+    must stay under the limit too (design §8.5, §16)."""
+    repo = tmp_path / "repo"
+
+    def git(*args: str) -> str:
+        done = subprocess.run(["git", *args], cwd=repo, capture_output=True, check=True)
+        return done.stdout.decode().strip()
+
+    repo.mkdir()
+    git("init", "-q")
+    git("config", "user.name", "t")
+    git("config", "user.email", "t@example.invalid")
+    tips: dict[str, str] = {}
+    blobs: set[str] = set()
+    for i in range(6):  # each ref adds its own pointer, two refs add nothing
+        git("checkout", "-q", "--orphan", f"b{i}")
+        name = "lfs.bin" if i < 4 else "plain.txt"
+        (repo / name).write_text(POINTER.replace("12345", str(i + 1)) if i < 4 else f"{i}\n")
+        git("add", "-A")
+        git("commit", "-q", "-m", str(i))
+        if i < 4:
+            blobs.add(git("rev-parse", f"HEAD:{name}"))
+        tips[f"b{i}"] = git("rev-parse", "HEAD")
+        git("update-ref", f"refs/code-syncer/source/b{i}", "HEAD")
+        git("rm", "-q", "-r", "--cached", ".")
+        (repo / name).unlink()
+    control = Control(deadline=time.monotonic() + 60, cancel=threading.Event())
+    session = GitSession(control, lambda _: None, [])
+    contains: list[int] = []
+    run = session.run
+
+    def counting(args: list[str], **kwargs: object) -> object:
+        if args[0] == "for-each-ref":
+            contains.append(sum(a.startswith("--contains=") for a in args))
+        return run(args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(session, "run", counting)
+    fixed = sum(
+        len(a) + 3
+        for a in session.command(
+            ["for-each-ref", "--format=%(objectname)", lfs_module.NS], cwd=repo
+        )
+    )
+    monkeypatch.setattr(lfs_module, "COMMAND_BUDGET", fixed + 2 * (len("--contains=") + 40 + 3))
+    try:
+        hit = LfsScanner(session, repo).introducers(blobs, list(tips.values()), [])
+    finally:
+        session.close()
+    assert hit == {tips[f"b{i}"] for i in range(4)}
+    assert contains == [2, 2]
 
 
 def test_git_ended_from_outside_while_stopping_is_an_interruption_req_exe_03(

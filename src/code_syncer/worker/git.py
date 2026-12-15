@@ -80,6 +80,9 @@ MIN_GIT_VERSION = (2, 32)  # rev-list --filter=object:type (design §16, ADR-002
 # Caches use reftable (2.45); schannel with a server's own CA checks IP address names
 # from cURL 8.11, which Git for Windows ships from 2.47.1 (design §8.10, ADR-0025).
 MIN_GIT_VERSION_WINDOWS = (2, 48)
+# Characters of a whole git command line: some commands take many arguments, and
+# Windows caps a command line at 32767 characters (design §16).
+COMMAND_BUDGET = 30_000 if os.name == "nt" else 256_000
 
 
 _install_dir: list[Path] = []  # found once; a failed lookup is tried again
