@@ -6,6 +6,7 @@
 | 里程碑 | 记录 |
 | --- | --- |
 | M3 生产部署 | [m3.md](./m3.md) |
+| Windows 适配 | [windows.md](./windows.md) |
 
 需要真实 systemd 或 Windows 环境的测试不在开发期间执行，统一记录在
 [发布前环境测试清单](./pre-release.md)，产品发布前在虚拟机上集中测试。
