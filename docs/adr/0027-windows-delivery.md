@@ -70,6 +70,10 @@ Windows 是目标平台，Server、Worker 与一体化都要支持，MUST 能完
   控制；服务账户对根目录可读（配置、主密钥），对 `data\`、`cache\` 与 `logs\`
   可写。不注册服务时，以管理员身份在控制台运行。以 `-InstallRoot` 与 `-DataRoot`
   指定目录、不注册服务时可不提升权限试装，此时安装者自己保留访问权限。
+- **信任缓存目录**：管理员在控制台运行过之后再以服务账户运行时，缓存仓库的
+  属主不是服务账户，Git 以 dubious ownership 拒绝（沙盒中实测）。Worker 对它
+  运行 Git 的目录传 `-c safe.directory`，而不是按损坏重建缓存；这依赖上面的
+  访问控制列表：只有 Worker 与管理员能写缓存目录（设计第 8.6 节）。
 - **验证**：在 Windows Sandbox 中断网运行冒烟测试（`packaging/smoke-windows.ps1`）：
   缺少 Python 或 Git 时拒绝安装；注册服务后检查服务账户、启动方式、程序路径与
   访问控制列表；启动服务后检查 `/healthz`、初始管理员登录、内置 Worker 上线；

@@ -16,6 +16,8 @@ server:
 
 # --- Standalone worker (code-syncer worker) ----------------------------------
 worker:
+  # Writable only by the account running the worker (and administrators): git trusts
+  # the repositories in it (design 8.6).
   cache_dir: /var/cache/code-syncer
   # server_url: https://sync.example.com
   # token_file: /etc/code-syncer/worker_token
