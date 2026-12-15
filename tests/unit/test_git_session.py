@@ -34,6 +34,39 @@ def test_adr_0013_plain_http_only_for_http_remotes() -> None:
     assert "protocol.allow=never" in http and "protocol.https.allow=always" in http
 
 
+def test_git_trusts_the_directory_it_runs_in_req_nfr_01_adr_0027(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A cache created by another account (console, then service) is not refused as
+    dubious ownership (design §8.6). Git's own test switch makes every repository look
+    owned by someone else, as the sandbox showed for NT SERVICE\\code-syncer."""
+    repo = tmp_path / "cache" / "repo.git"
+    subprocess.run(["git", "init", "-q", "--bare", str(repo)], check=True)
+    monkeypatch.setenv("GIT_TEST_ASSUME_DIFFERENT_OWNER", "1")
+    monkeypatch.setattr(
+        git_module,
+        "PASSTHROUGH_ENV",
+        (*git_module.PASSTHROUGH_ENV, "GIT_TEST_ASSUME_DIFFERENT_OWNER"),
+    )
+    refused = subprocess.run(
+        ["git", "rev-parse", "--is-bare-repository"], cwd=repo, capture_output=True, text=True
+    )
+    assert refused.returncode == 128 and "dubious ownership" in refused.stderr
+    control = Control(deadline=time.monotonic() + 60, cancel=threading.Event())
+    session = GitSession(control, lambda _: None, [])
+    try:
+        # A path that is not in its final form: the trusted value must be.
+        indirect = tmp_path / "cache" / ".." / "cache" / "repo.git"
+        trusted = session.run(["config", "--get-all", "safe.directory"], cwd=indirect)
+        bare = session.run(["rev-parse", "--is-bare-repository"], cwd=indirect)
+        elsewhere = session.command(["status"])
+    finally:
+        session.close()
+    assert trusted.stdout.strip() == repo.resolve().as_posix()
+    assert bare.stdout.strip() == "true"
+    assert not any(a.startswith("safe.directory") for a in elsewhere)
+
+
 def test_slow_command_with_stdin() -> None:
     """Regression: stdin must survive the 0.2 s cancellation polling (fetch --stdin)."""
     control = Control(deadline=time.monotonic() + 30, cancel=threading.Event())

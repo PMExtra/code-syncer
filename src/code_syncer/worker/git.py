@@ -357,9 +357,18 @@ class GitSession:
             args += ["-c", opt]
         return args
 
-    def command(self, args: Sequence[str], remote: RemoteSpec | None = None) -> list[str]:
+    def command(
+        self, args: Sequence[str], remote: RemoteSpec | None = None, cwd: Path | None = None
+    ) -> list[str]:
         """The full command line ``run`` starts."""
-        return ["git", *self._config(remote), *args]
+        trust: list[str] = []
+        if cwd is not None:
+            # The worker's own directory, whoever created it: an administrator running
+            # the worker in a console leaves caches the service account does not own,
+            # which Git would refuse as dubious ownership (design §8.6). Only protected
+            # configuration such as -c can set this, and only the worker writes there.
+            trust = ["-c", f"safe.directory={cwd.resolve().as_posix()}"]
+        return ["git", *self._config(remote), *trust, *args]
 
     def _start(self, cmd: list[str], **kwargs: Any) -> tuple[subprocess.Popen[bytes], _Ender]:
         """Start git so that cancelling can also stop the helpers it starts (git-lfs,
@@ -416,7 +425,7 @@ class GitSession:
         ``stdout_to`` writes the output to that file instead of holding it in memory."""
         self.control.check()
         self.log("$ git " + " ".join(args))
-        cmd = self.command(args, remote)
+        cmd = self.command(args, remote, cwd)
         # Input goes through an unlinked temp file, not a pipe: communicate() cannot keep
         # feeding a pipe across the timeout retries used for cancellation polling.
         with (

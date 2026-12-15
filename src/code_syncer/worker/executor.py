@@ -284,7 +284,7 @@ class RunExecutor:
 
     def _push(self, remote: RemoteSpec, items: list[PlanItem]) -> None:
         base = ["push", "--porcelain", "--no-verify", remote.url]
-        fixed = sum(len(a) + 3 for a in self.git.command(base, remote))
+        fixed = sum(len(a) + 3 for a in self.git.command(base, remote, self.repo))
         for batch in push_batches(items, PUSH_BATCH, max(PUSH_COMMAND_BUDGET - fixed, 1)):
             args = list(base)
             args += [_lease_arg(i) for i in batch]
@@ -371,7 +371,7 @@ class RunExecutor:
         error = ""
         for options in ([], ["--all"]):
             base = ["lfs", "fetch", *options, self.source.url]
-            fixed = sum(len(a) + 3 for a in self.git.command(base, self.source))
+            fixed = sum(len(a) + 3 for a in self.git.command(base, self.source, self.repo))
             for batch in arg_batches(shas, max(PUSH_COMMAND_BUDGET - fixed, 1)):
                 res = self.git.run([*base, *batch], cwd=self.repo, remote=self.source, check=False)
                 if res.returncode != 0:
