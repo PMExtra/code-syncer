@@ -1,0 +1,23 @@
+<!-- Windows Sandbox for the Windows smoke test with a network, for development: online,
+     the Python installer takes seconds instead of minutes (design 18.4). Releases use
+     smoke-windows.wsb, which is offline. Replace the two host folders: SHARED holds
+     smoke-windows.ps1 (from packaging\), the package zip and the Python and Git
+     installers; OUT receives smoke-windows.log. -->
+<Configuration>
+  <Networking>Default</Networking>
+  <MappedFolders>
+    <MappedFolder>
+      <HostFolder>C:\code-syncer-smoke\shared</HostFolder>
+      <SandboxFolder>C:\shared</SandboxFolder>
+      <ReadOnly>true</ReadOnly>
+    </MappedFolder>
+    <MappedFolder>
+      <HostFolder>C:\code-syncer-smoke\out</HostFolder>
+      <SandboxFolder>C:\out</SandboxFolder>
+      <ReadOnly>false</ReadOnly>
+    </MappedFolder>
+  </MappedFolders>
+  <LogonCommand>
+    <Command>powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\shared\smoke-windows.ps1 -Shared C:\shared -Out C:\out</Command>
+  </LogonCommand>
+</Configuration>

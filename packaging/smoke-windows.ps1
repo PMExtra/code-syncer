@@ -1,26 +1,33 @@
 <#
 .SYNOPSIS
-Smoke-test the Windows offline package in a clean, offline Windows Sandbox (design 18.4).
+Smoke-test the Windows offline package as an administrator on a clean Windows (design 18.4).
 
 .DESCRIPTION
-Run inside the sandbox as its administrator (smoke-windows.wsb does this), with a
-folder holding the package zip and the offline installers of Python and Git for
-Windows. Checks, in order: refusal without Python, refusal of a Worker without Git,
-installation with the service, ACLs, service start, /healthz, the built-in Worker,
-stop through Shawl's Ctrl+C, a database the service cannot write and its repair
-(design 18.5), a repeated install and the refusal to downgrade.
-Writes smoke-windows.log next to the package and ends with "SMOKE OK" or "SMOKE FAILED".
+Runs in Windows Sandbox (smoke-windows.wsb offline, smoke-windows-online.wsb with a
+network) or, with -SkipDeps, on a machine that already has Python and Git (a VM
+snapshot). Checks, in order: refusal without Python, refusal of a Worker without Git
+(both skipped with -SkipDeps), installation with the service, ACLs, service start,
+/healthz, the built-in Worker, stop through Shawl's Ctrl+C, a database the service
+cannot write and its repair (design 18.5), recovery after the command is killed, a
+repeated install, an upgrade while the service runs and the refusal to downgrade.
+Writes smoke-windows.log to Out and ends with "SMOKE OK" or "SMOKE FAILED".
 
 .PARAMETER Shared
-The folder with code-syncer-*-windows-x86_64.zip, python-3.15*-amd64.exe and
-Git-*-64-bit.exe (mapped read-only into the sandbox).
+The folder with code-syncer-*-windows-x86_64.zip and, without -SkipDeps,
+python-3.15*-amd64.exe and Git-*-64-bit.exe (read-only is enough).
 
 .PARAMETER Out
-A writable folder for the log (mapped read-write).
+A writable folder for the log.
+
+.PARAMETER SkipDeps
+Python 3.15 and Git are already installed (a VM snapshot, for instance): skip the
+refusals without them and their installation, and check they are there instead. Shared
+then only needs the package zip.
 #>
 param(
     [Parameter(Mandatory)] [string] $Shared,
-    [Parameter(Mandatory)] [string] $Out
+    [Parameter(Mandatory)] [string] $Out,
+    [switch] $SkipDeps
 )
 $ErrorActionPreference = 'Stop'
 Start-Transcript -Path (Join-Path $Out 'smoke-windows.log') -Force | Out-Null
@@ -58,21 +65,32 @@ try {
     $install = Join-Path $package.FullName 'install.ps1'
     $ps = { param($Arguments) & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $install @Arguments 2>&1 }
 
-    $result = & $ps -Arguments @()
-    Check 'refuses without Python, with guidance' ($LASTEXITCODE -ne 0 -and "$result" -match 'Install for all users') $result
+    if ($SkipDeps) {
+        $env:Path = [Environment]::GetEnvironmentVariable('Path', 'Machine')
+        # Where install.ps1 looks first (install.ps1 also accepts WOW6432Node).
+        $pythonKeys = 'HKLM:\SOFTWARE\Python\PythonCore\3.15\InstallPath',
+            'HKLM:\SOFTWARE\WOW6432Node\Python\PythonCore\3.15\InstallPath'
+        $python = @($pythonKeys | Where-Object { Test-Path $_ }).Count -gt 0
+        $git = Get-Command git.exe -ErrorAction SilentlyContinue
+        Check 'Python 3.15 (all users) and Git are installed already' ($python -and $null -ne $git) `
+            "Python 3.15: $python; git: $($git.Source)"
+    } else {
+        $result = & $ps -Arguments @()
+        Check 'refuses without Python, with guidance' ($LASTEXITCODE -ne 0 -and "$result" -match 'Install for all users') $result
 
-    $python = Get-ChildItem $Shared -Filter 'python-3.15*-amd64.exe' | Select-Object -First 1
-    Install-Offline $python.FullName '/quiet', 'InstallAllUsers=1', 'PrependPath=1', `
-        'Include_test=0', 'Include_doc=0', 'Include_tcltk=0', 'Include_dev=0', 'Include_launcher=0', 'Shortcuts=0', `
-        '/log', ('"{0}"' -f (Join-Path $Out 'python-install.log'))
-    $env:Path = [Environment]::GetEnvironmentVariable('Path', 'Machine')
+        $python = Get-ChildItem $Shared -Filter 'python-3.15*-amd64.exe' | Select-Object -First 1
+        Install-Offline $python.FullName '/quiet', 'InstallAllUsers=1', 'PrependPath=1', `
+            'Include_test=0', 'Include_doc=0', 'Include_tcltk=0', 'Include_dev=0', 'Include_launcher=0', 'Shortcuts=0', `
+            '/log', ('"{0}"' -f (Join-Path $Out 'python-install.log'))
+        $env:Path = [Environment]::GetEnvironmentVariable('Path', 'Machine')
 
-    $result = & $ps -Arguments @('-Role', 'worker')
-    Check 'refuses a Worker without Git, with guidance' ($LASTEXITCODE -ne 0 -and "$result" -match 'git-scm.com') $result
+        $result = & $ps -Arguments @('-Role', 'worker')
+        Check 'refuses a Worker without Git, with guidance' ($LASTEXITCODE -ne 0 -and "$result" -match 'git-scm.com') $result
 
-    $git = Get-ChildItem $Shared -Filter 'Git-*-64-bit.exe' | Select-Object -First 1
-    Install-Offline $git.FullName '/VERYSILENT', '/NORESTART', '/SUPPRESSMSGBOXES', ('/LOG="{0}"' -f (Join-Path $Out 'git-install.log'))
-    $env:Path = [Environment]::GetEnvironmentVariable('Path', 'Machine')
+        $git = Get-ChildItem $Shared -Filter 'Git-*-64-bit.exe' | Select-Object -First 1
+        Install-Offline $git.FullName '/VERYSILENT', '/NORESTART', '/SUPPRESSMSGBOXES', ('/LOG="{0}"' -f (Join-Path $Out 'git-install.log'))
+        $env:Path = [Environment]::GetEnvironmentVariable('Path', 'Machine')
+    }
 
     $result = & $ps -Arguments @('-Service', 'all-in-one')
     Check 'installs and registers the service' ($LASTEXITCODE -eq 0) $result
@@ -205,3 +223,4 @@ catch {
 }
 if ($failed) { Write-Host 'SMOKE FAILED' } else { Write-Host 'SMOKE OK' }
 Stop-Transcript | Out-Null
+exit [int]$failed
