@@ -33,7 +33,19 @@
 
 ## Windows
 
-Windows 适配已验收，结果见 [Windows 适配验收记录](./windows.md)。尚未验证的：
+Windows 适配已验收，结果见 [Windows 适配验收记录](./windows.md)。
+
+环境：适配期间在 Windows 开发主机上搭建的 VMware 虚拟机可以直接复用，不需要另行
+搭建（验收记录第 1 节）。虚拟机为 Windows Server 2019（17763），快照 `clean`
+（只有系统）、`deps`（另装有 Python 与 Git）、`deps-running`（同上，开机状态）、
+`full-running`（另有 PostgreSQL 18.6 服务与 WSL1 中带 `sshd`、git 的 Debian 13，
+可运行全部测试）；冒烟测试用 `packaging/smoke-vmware.sh` 运行。重建
+`full-running` 时注意：内核版本 17763（Windows 10 1809 与 Windows Server 2019）
+的 WSL1 没有 `wsl --import`，Debian 中 systemd 软件包的安装后脚本也因缺少文件锁
+支持而失败。因此 Debian 经商店的启动器安装，跳过该安装后脚本，并手工创建 `sshd`
+系统用户。
+
+尚未验证的：
 
 - **未提升权限的控制台**：在安装后的主机上以普通用户运行，得到以管理员身份运行
   的指引（技术设计第 18.5 节）。
