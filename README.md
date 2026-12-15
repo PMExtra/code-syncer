@@ -55,7 +55,7 @@ packaging/smoke.sh        # 在断网容器中验证（在宿主机运行，需�
 （Python、uv、Node.js LTS、git、git-lfs、OpenSSH），只挂载仓库目录：
 
 ```sh
-docker build -t code-syncer-dev dev/
+docker build -t code-syncer-dev --build-arg DEV_UID="$(id -u)" --build-arg DEV_GID="$(id -g)" dev/
 docker network create code-syncer-net
 docker run -d --name code-syncer-pg --network code-syncer-net \
   -e POSTGRES_USER=test -e POSTGRES_PASSWORD=test \
@@ -68,6 +68,15 @@ docker exec code-syncer-dev uv sync
 之后的命令都在容器内执行，例如 `docker exec code-syncer-dev uv run pytest`。
 虚拟环境位于容器内的 `/opt/venv`；容器内访问 PostgreSQL 的地址是
 `code-syncer-pg:5432`。
+
+容器内以普通用户 `dev` 运行：以 root 运行时，依赖属主与访问权限的测试会被跳过。
+容器不放宽 Git 的属主检查，因此在 Linux 宿主机上构建镜像时，需要传入仓库属主的
+UID 与 GID（如上，默认均为 1000），否则 Git 会拒绝该仓库，容器内也无法写入仓库
+目录；以前用 root 容器生成的文件（如 `web/node_modules`、`dist/`、`.cache/`）
+需要先改回仓库属主。以上针对以 root 运行的 Docker；无 root 的 Docker 或 Podman
+会把宿主机用户映射为容器内的 root，需要另行映射（如 Podman 的
+`--userns=keep-id`）。macOS 上的 OrbStack 让挂载的文件显示为当前用户所有，不受
+影响。
 
 ### 测试与检查
 

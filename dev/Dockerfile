@@ -9,8 +9,6 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends git git-lfs openssh-server openssh-client \
         curl zstd shellcheck \
     && rm -rf /var/lib/apt/lists/*
-# The checkout is bind-mounted and may belong to another UID (Linux hosts).
-RUN git config --system --add safe.directory '*'
 COPY --from=node /usr/local/bin/node /usr/local/bin/node
 COPY --from=node /usr/local/lib/node_modules /usr/local/lib/node_modules
 RUN ln -s ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
@@ -18,3 +16,16 @@ RUN ln -s ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
 COPY --from=uv /uv /uvx /usr/local/bin/
 # Keep the virtualenv inside the container so the bind-mounted checkout stays clean.
 ENV UV_LINK_MODE=copy UV_PROJECT_ENVIRONMENT=/opt/venv UV_PYTHON_DOWNLOADS=never
+# Tests run as an ordinary user, as in production: as root the ownership and permission
+# tests skip, and Git's ownership check must stay in force (no global safe.directory).
+# On Linux hosts pass the checkout owner's IDs so Git trusts the bind-mounted checkout
+# and the container can write to it. (Not UID/GID: UID is read-only in bash.)
+# /run/sshd is sshd's privilege separation directory; the SSH tests cannot create it.
+ARG DEV_UID=1000
+ARG DEV_GID=1000
+RUN test "$DEV_UID" != 0 || { echo "DEV_UID must not be 0" >&2; exit 1; }; \
+    groupadd -o -g "$DEV_GID" dev \
+    && useradd -o -m -u "$DEV_UID" -g "$DEV_GID" -s /bin/bash dev \
+    && install -d -o dev -g dev /opt/venv \
+    && install -d -m 0755 /run/sshd
+USER dev
