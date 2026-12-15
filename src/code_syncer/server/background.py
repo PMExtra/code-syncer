@@ -11,7 +11,7 @@ from sqlalchemy.orm import Session, sessionmaker
 from code_syncer.server.config import Settings
 from code_syncer.server.services import credential_events, worker_ops
 from code_syncer.server.services.probes import schedule_reconciles
-from code_syncer.server.services.retention import run_cleanup
+from code_syncer.server.services.retention import CleanupReport, run_cleanup
 from code_syncer.server.services.runs import reap_expired_leases
 
 log = logging.getLogger(__name__)
@@ -27,6 +27,7 @@ class BackgroundLoop:
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._run, name="background-loop", daemon=True)
         self._next_cleanup = time.monotonic() + settings.cleanup_delay_seconds
+        self._cleanup_step = 0  # where the unfinished clean-up carries on
         self._next_expiry_check = time.monotonic()
         # Workers could not reach a stopped Server: give them time to come back first.
         self._next_worker_check = time.monotonic() + worker_ops.OFFLINE_AFTER.total_seconds()
@@ -83,23 +84,31 @@ class BackgroundLoop:
     def cleanup_if_due(self) -> None:
         """Runs the retention clean-up a slice at a time (design §14.3).
 
-        Each tick spends at most the budget; an unfinished clean-up carries on next tick,
-        and the next one starts an interval after the last one finished.
+        Each tick spends at most the budget; an unfinished clean-up carries on next tick
+        from the step it stopped at (also after an error), and the next one starts an
+        interval after the last one finished.
         """
         now = time.monotonic()
         if now < self._next_cleanup:
             return
+        report = CleanupReport(next_step=self._cleanup_step)
         try:
             with self._factory() as db:
-                report = run_cleanup(
-                    db, self._settings, deadline=now + self._settings.cleanup_budget_seconds
+                run_cleanup(
+                    db,
+                    self._settings,
+                    deadline=now + self._settings.cleanup_budget_seconds,
+                    start=self._cleanup_step,
+                    report=report,
                 )
         except Exception:
             log.exception("retention clean-up failed")
+            self._cleanup_step = report.next_step
             self._next_cleanup = now + CLEANUP_RETRY_SECONDS
             return
         if report.deleted:
             log.info("retention clean-up deleted %s", report.deleted)
+        self._cleanup_step = report.next_step
         if report.done:
             self._next_cleanup = time.monotonic() + self._settings.cleanup_interval_seconds
 

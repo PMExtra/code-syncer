@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import time
+from collections.abc import Callable
 from dataclasses import replace
 from datetime import datetime, timedelta
+from types import SimpleNamespace
 
 import pytest
 from sqlalchemy import delete, func, select, update
@@ -13,6 +15,7 @@ from sqlalchemy.orm import Session
 from code_syncer.config import RetentionSection
 from code_syncer.core.outcome import RunStatus
 from code_syncer.core.plan import Action, ItemStatus
+from code_syncer.server import background
 from code_syncer.server.background import BackgroundLoop
 from code_syncer.server.config import Settings
 from code_syncer.server.models import (
@@ -25,6 +28,7 @@ from code_syncer.server.models import (
     utcnow,
 )
 from code_syncer.server.run_logs import RunLogStore
+from code_syncer.server.services import retention
 from code_syncer.server.services import runs as runs_service
 from code_syncer.server.services.retention import run_cleanup
 from tests.integration.conftest import Platform, register_git_server, remote
@@ -233,6 +237,106 @@ def test_background_loop_runs_cleanup_when_due_req_aud_07(
     with _db(p) as db:
         assert _count(db, Run) == runs - 2
     assert loop._next_cleanup > time.monotonic() + 3000  # next one a day later
+
+
+def _slow_runs(monkeypatch: pytest.MonkeyPatch) -> tuple[list[int], Callable[[], float]]:
+    """Every run deletion query outlasts the clean-up's time budget: the clock, shared
+    by the clean-up and the background loop, jumps a minute."""
+    jumped = [0]
+
+    def now() -> float:
+        return time.monotonic() + jumped[0] * 60
+
+    monkeypatch.setattr(retention, "time", SimpleNamespace(monotonic=now))
+    monkeypatch.setattr(background, "time", SimpleNamespace(monotonic=now))
+    delete_runs: Callable[..., int] = retention._delete_runs
+
+    def slow(*args: object) -> int:
+        jumped[0] += 1
+        return delete_runs(*args)
+
+    monkeypatch.setattr(retention, "_delete_runs", slow)
+    return jumped, now
+
+
+def _old_audit(p: Platform) -> int:
+    with _db(p) as db:
+        db.execute(update(AuditLog).values(created_at=utcnow() - 400 * DAY))
+        db.commit()
+        return _count(db, AuditLog)
+
+
+def _due_loop(p: Platform) -> BackgroundLoop:
+    """A loop whose clean-up is due; the budget is generous, so that only the faked
+    slow steps outlast it, not a busy test machine (the clock jumps a minute)."""
+    settings = replace(
+        p.settings,
+        cleanup_delay_seconds=0,
+        cleanup_interval_seconds=3600,
+        cleanup_budget_seconds=30,
+    )
+    return BackgroundLoop(p.app.state.sessionmaker, settings)
+
+
+def test_cleanup_carries_on_from_the_step_it_stopped_at_req_aud_07(
+    platform: Platform, git_server: GitHttpServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A step whose query alone outlasts the budget must not starve the later steps:
+    each tick used to start over and stop at that step again (design §14.3)."""
+    p = platform
+    _history(p, git_server)
+    assert _old_audit(p) > 0
+    jumped, now = _slow_runs(monkeypatch)
+    loop = _due_loop(p)
+    loop.cleanup_if_due()  # up to the failed runs, which take too long
+    loop.cleanup_if_due()  # the other runs, again too long
+    assert jumped[0] == 2
+    with _db(p) as db:
+        assert _count(db, AuditLog) > 0
+    assert loop._next_cleanup <= now()  # not finished yet
+    loop.cleanup_if_due()  # the rest, without running either runs step again
+    assert jumped[0] == 2
+    with _db(p) as db:
+        assert _count(db, AuditLog) == 0
+    assert loop._next_cleanup > now() + 3000  # done: the next one an interval later
+    loop._next_cleanup = now()
+    loop.cleanup_if_due()  # a new clean-up starts from the first step
+    assert jumped[0] == 3
+
+
+def test_cleanup_retries_from_the_step_that_failed_req_aud_07(
+    platform: Platform, git_server: GitHttpServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    p = platform
+    _history(p, git_server)
+    _old_audit(p)
+    delete_audit: Callable[..., int] = retention._delete_audit
+    calls = {"runs": 0, "audit": 0}
+
+    def failing_audit(*args: object) -> int:
+        calls["audit"] += 1
+        if calls["audit"] == 1:
+            raise RuntimeError("database went away")
+        return delete_audit(*args)
+
+    delete_runs: Callable[..., int] = retention._delete_runs
+
+    def counted_runs(*args: object) -> int:
+        calls["runs"] += 1
+        return delete_runs(*args)
+
+    monkeypatch.setattr(retention, "_delete_audit", failing_audit)
+    monkeypatch.setattr(retention, "_delete_runs", counted_runs)
+    loop = _due_loop(p)
+    loop.cleanup_if_due()
+    assert calls == {"runs": 2, "audit": 1}
+    assert loop._next_cleanup > time.monotonic() + 500  # retried in a few minutes
+    loop._next_cleanup = time.monotonic()
+    loop.cleanup_if_due()
+    assert calls == {"runs": 2, "audit": 2}  # the runs steps were not repeated
+    with _db(p) as db:
+        assert _count(db, AuditLog) == 0
+    assert loop._next_cleanup > time.monotonic() + 3000
 
 
 def _days_ago(days: int) -> datetime:

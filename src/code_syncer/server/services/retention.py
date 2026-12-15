@@ -1,8 +1,8 @@
 """Data retention: the daily clean-up of history (REQ-AUD-07, design §14.3).
 
 Every step deletes in batches and commits each one, so no transaction stays open for
-long. Steps are plain queries over what is old enough, so a clean-up cut short by its
-time budget simply runs again later and carries on where the rows still are.
+long. A clean-up cut short by its time budget carries on later from the step it stopped
+at, so that a step whose query alone outlasts the budget does not starve the later ones.
 """
 
 from __future__ import annotations
@@ -43,6 +43,7 @@ OUTBOX_KEPT = timedelta(days=7)  # sent or dropped notifications (design §14.3)
 class CleanupReport:
     deleted: dict[str, int] = field(default_factory=dict)
     done: bool = True
+    next_step: int = 0  # where an unfinished clean-up carries on
 
     def add(self, what: str, count: int) -> None:
         if count:
@@ -55,10 +56,14 @@ def run_cleanup(
     *,
     now: datetime | None = None,
     deadline: float | None = None,
+    start: int = 0,
+    report: CleanupReport | None = None,
 ) -> CleanupReport:
     """Deletes what is past its retention; stops early when ``deadline`` (monotonic) passes.
 
-    ``done`` is False when time ran out before every step finished.
+    Begins at step ``start``. ``done`` is False when time ran out before every step
+    finished; ``next_step`` is then the step to carry on from. Pass ``report`` to learn
+    the step that was under way when an exception escapes.
     """
     now = now or utcnow()
     policy = settings.retention
@@ -66,7 +71,7 @@ def run_cleanup(
     unchanged = now - timedelta(days=policy.unchanged_days)
     failed = now - timedelta(days=policy.failed_days)
     audit = now - timedelta(days=policy.audit_days)
-    report = CleanupReport()
+    report = report or CleanupReport()
 
     # Ref results go by their own outcome, whatever their run did.
     # A failure counts first: a target that could not be listed fails as a ``noop``.
@@ -93,7 +98,9 @@ def run_cleanup(
         ("notifications", partial(_delete_notifications, db, now - OUTBOX_KEPT)),
     ]
 
-    for what, step in steps:
+    for index in range(start, len(steps)):
+        what, step = steps[index]
+        report.next_step = index
         while True:
             if deadline is not None and time.monotonic() >= deadline:
                 report.done = False
@@ -102,6 +109,7 @@ def run_cleanup(
             report.add(what, count)
             if count < BATCH:
                 break
+    report.next_step = 0
     return report
 
 
