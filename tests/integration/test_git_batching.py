@@ -3,6 +3,8 @@ REQ-NFR-03)."""
 
 from __future__ import annotations
 
+import os
+import subprocess
 from collections import Counter
 from typing import Any
 
@@ -186,3 +188,48 @@ def test_push_budget_leaves_room_for_the_rest_of_the_command(
     url = f"{git.url}/dst.git"
     # The URL, the CA file and hooks paths and the fixed options are all taken off.
     assert budget < executor.PUSH_COMMAND_BUDGET - len(url) - len("push --porcelain")
+
+
+def test_long_ref_names_stay_under_the_command_line_limit_req_nfr_01(
+    platform: Platform, git_server: GitHttpServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Many long ref names with the real budget: every git command line stays under
+    Windows' 32767 characters, the push is split, and every ref arrives (design §16)."""
+    p, git = platform, git_server
+    lengths: list[tuple[str, int]] = []
+    original = GitSession.command
+
+    def command(self: GitSession, args: Any, *rest: Any, **kwargs: Any) -> list[str]:
+        cmd = original(self, args, *rest, **kwargs)
+        lengths.append((str(args[0]), len(subprocess.list2cmdline(cmd))))
+        return cmd
+
+    monkeypatch.setattr(GitSession, "command", command)
+    for name in ("src", "dst"):
+        git.create_repo(name)
+    sha = git.commit("src.git", "c1")
+    names = {f"refs/heads/{i:03d}-" + "n" * 190: sha for i in range(300)}
+    git.set_refs("src.git", names)
+    setup = register_git_server(p, git)
+    job = p.api.post(
+        p.t("/jobs"),
+        {
+            "name": "j",
+            "remotes": [
+                remote(setup, "s", "source", "src.git"),
+                remote(setup, "t", "target", "dst.git"),
+            ],
+            "rules": [{"source_pattern": "refs/heads/*"}],
+        },
+        expect=201,
+    )["job"]["id"]
+    run_id = p.api.post(p.t(f"/jobs/{job}/sync"), {}, expect=202)["run_id"]
+    assert p.agent.run_once() == 1
+    assert p.api.get(p.t(f"/runs/{run_id}"))["status"] == "succeeded"
+    assert git.refs("dst.git") == git.refs("src.git")
+    pushes = [n for verb, n in lengths if verb == "push"]
+    if os.name == "nt":
+        assert max(n for _, n in lengths) < 32767
+        assert len(pushes) > 1  # 300 refs of about 200 characters, twice each
+    else:  # one push fits the larger POSIX budget
+        assert max(n for _, n in lengths) < executor.PUSH_COMMAND_BUDGET
