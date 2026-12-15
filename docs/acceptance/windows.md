@@ -15,7 +15,7 @@
 | 开发与自动化测试 | Windows 11 x86_64（26300），Python 3.15.3，Git for Windows 2.56.1 |
 | Git for Windows 的下限 | 便携版 2.45.2、2.47.1、2.48.1 运行全部测试 |
 | 安装与服务 | 断网的 Windows Sandbox（Windows 11 26100），Python 3.15.3 与 Git for Windows 2.56.1.2 的离线安装程序 |
-| 最低服务器版本 | VMware 虚拟机中的 Windows Server 2019（17763），联网；冒烟测试由 `packaging/smoke-vmware.sh` 执行：从只有系统的快照完整运行（安装 Python 3.15.3 与 Git for Windows 2.56.1.2），以及在已装好两者的快照上以 `-SkipDeps` 运行 |
+| 最低服务器版本 | VMware 虚拟机中的 Windows Server 2019（17763），联网；冒烟测试由 `packaging/smoke-vmware.sh` 执行：从只有系统的快照完整运行（安装 Python 3.15.3 与 Git for Windows 2.56.1.2），以及在已装好两者的快照上以 `-SkipDeps` 运行；全部自动化测试在同一虚拟机中运行，PostgreSQL 18.6 为本机服务，SSH 测试的服务端是虚拟机中 WSL1 的 Debian 13 |
 | PostgreSQL | WSL（Debian）中 Docker 的 `postgres:18-alpine` |
 | SSH 测试的服务端 | WSL 中的 `sshd`（技术设计第 16.1 节） |
 | Linux 回归 | WSL（Debian），SQLite 与 PostgreSQL |
@@ -26,7 +26,8 @@
 
 | 平台 | 通过 | 跳过 |
 | --- | --- | --- |
-| Windows | 426 | 2（只在 POSIX 上运行的属主与权限测试） |
+| Windows 11 | 426 | 2（只在 POSIX 上运行的属主与权限测试） |
+| Windows Server 2019 | 426 | 2（同上） |
 | Linux | 422 | 6（只在 Windows 上运行的测试） |
 
 沙盒冒烟测试 24 项全部通过。
@@ -69,16 +70,17 @@ Git for Windows 2.45.2 上 66 个测试失败（schannel 对配置了 CA、以 I
 
 ## 5. 未验证的部分
 
-- **最低支持版本**：Windows Server 2019（17763）上冒烟测试全部通过（完整运行
-  24 项，含缺少 Python 或 Git 时的拒绝；`-SkipDeps` 23 项），但没有完成真实同步；
-  Windows 10 没有实测。
+- **Windows 10**：没有单独测试（用户决定）。Windows 10 1809 与 Windows Server 2019
+  同为 17763 内核，Server 2019 上全部自动化测试（含其中 HTTPS、SSH 与 LFS 的同步）
+  与冒烟测试都已通过，更新的 Windows 10 版本内核更新。安装脚本也接受 1809 之前的
+  Windows 10（1507–1803），这些版本没有测试，微软已停止支持。
+- **未提升权限的控制台**：读不到数据根目录时的指引只在单元测试中以拒绝访问模拟，
+  没有在安装后的主机上以普通用户实测。
 - **服务停止时上报被中断的运行**：控制台中 Ctrl+C 与 Ctrl+Break 的路径有自动化
   测试，服务停止由 Shawl 发送 Ctrl+C，冒烟测试只验证了停止顺序，没有在执行中的
   运行。
-- **未提升权限的控制台**：读不到数据根目录时的指引只在单元测试中以拒绝访问模拟，
-  没有在安装后的主机上以普通用户实测。
 
-这三项留在[发布前环境测试清单](./pre-release.md)中。
+后两项留在[发布前环境测试清单](./pre-release.md)中。
 
 ## 6. 已知问题与后续事项
 
