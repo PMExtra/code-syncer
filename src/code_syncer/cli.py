@@ -1,4 +1,5 @@
-"""Command line entry points: server, worker, all-in-one, admin, migrate.
+"""Command line entry points: server, worker, all-in-one, admin, migrate,
+repair-permissions.
 
 Flags are optional overrides of the deployment configuration (design §17):
 each one names the setting path it overrides.
@@ -8,10 +9,12 @@ from __future__ import annotations
 
 import argparse
 import logging
+import os
 import signal
 import sys
 import threading
 from collections.abc import Callable
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 from code_syncer import __version__
@@ -41,13 +44,57 @@ WORKER_FLAGS = {
     "ca_file": "worker.tls.ca_file",
 }
 ADMIN_FLAGS = {"data_dir": "data_dir"}
+REPAIR_FLAGS = {"data_dir": "data_dir", "cache_dir": "worker.cache_dir"}
 
 
-def _config(args: argparse.Namespace, flags: dict[str, str]) -> Config:
+def _config_file(args: argparse.Namespace) -> Path | None:
+    from code_syncer.config import CONFIG_FILE_ENV
+
+    name = getattr(args, "config", None) or os.environ.get(CONFIG_FILE_ENV)
+    return Path(name) if name else None
+
+
+def _config(args: argparse.Namespace, flags: dict[str, str], mode: str | None = None) -> Config:
+    """The configuration; with ``mode``, after checking what that command needs to
+    read and write is within the running account's reach (design §18.5)."""
+    from code_syncer import access
     from code_syncer.config import load_config
 
+    config_file = _config_file(args)
+    if config_file is not None:
+        access.ensure_readable(config_file)
     overrides = {path: getattr(args, dest, None) for dest, path in flags.items()}
-    return load_config(args.config, overrides)
+    config = load_config(args.config, overrides)
+    if mode is not None:
+        _check_access(config, mode, config_file)
+    return config
+
+
+def _check_access(config: Config, mode: str, config_file: Path | None) -> None:
+    from code_syncer import access
+
+    needs = access.Needs()
+    if mode == "worker":
+        worker = config.worker
+        needs.read += [p for p in (worker.token_file, worker.tls.ca_file) if p]
+        cache = worker.cache_dir.resolve()
+        needs.caches.append(cache)
+        access.warn_if_root_on_foreign_state(cache)
+    else:
+        data_dir = config.data_dir.resolve()
+        tls = config.server.tls
+        needs.read += [p for p in (config.master_key_file, tls.cert, tls.key) if p]
+        # The default database as Settings has it; SQLite also writes beside it.
+        url = config.database.url or f"sqlite:///{data_dir / 'code-syncer.db'}"
+        databases = access.sqlite_files(url)
+        needs.write_files += databases
+        needs.write_dirs += [db.parent for db in databases[:1]]
+        if mode != "admin":  # migrate and reset-password touch only the database
+            needs.write_dirs += [data_dir, *access.log_dirs(data_dir / "logs")]
+        if mode == "all-in-one":
+            needs.caches.append(data_dir / "cache")
+        access.warn_if_root_on_foreign_state(data_dir)
+    access.ensure(needs, config_file)
 
 
 def _settings(config: Config) -> Settings:
@@ -147,7 +194,7 @@ def _print_initial_admin(app: FastAPI) -> None:
 def cmd_server(args: argparse.Namespace) -> int:
     from code_syncer.server.app import create_app
 
-    config = _config(args, SERVER_FLAGS)
+    config = _config(args, SERVER_FLAGS, "server")
     settings = _serving_settings(config)
     app = create_app(settings)
     _print_initial_admin(app)
@@ -186,7 +233,7 @@ def cmd_all_in_one(args: argparse.Namespace) -> int:
     from code_syncer.worker.client import WorkerClient
     from code_syncer.worker.tls import MODE_LOOPBACK_HTTP, TlsSetup, builtin_pinned
 
-    config = _config(args, SERVER_FLAGS)
+    config = _config(args, SERVER_FLAGS, "all-in-one")
     _require_git()
     settings = _serving_settings(config)
     app = create_app(settings)
@@ -235,7 +282,7 @@ def cmd_worker(args: argparse.Namespace) -> int:
     from code_syncer.worker.tls import worker_tls
 
     _require_git()
-    worker = _config(args, WORKER_FLAGS).worker
+    worker = _config(args, WORKER_FLAGS, "worker").worker
     if not worker.server_url:
         raise ConfigError("worker.server_url is required (--server-url)")
     token = read_secret(worker.token, worker.token_file, "worker.token")
@@ -262,7 +309,7 @@ def cmd_reset_password(args: argparse.Namespace) -> int:
     from code_syncer.server.bootstrap import reset_password
     from code_syncer.server.db import make_engine, make_sessionmaker
 
-    settings = _settings(_config(args, ADMIN_FLAGS))
+    settings = _settings(_config(args, ADMIN_FLAGS, "admin"))
     engine = make_engine(settings.database_url)
     migrate.upgrade(engine)
     with make_sessionmaker(engine)() as db:
@@ -279,9 +326,73 @@ def cmd_migrate(args: argparse.Namespace) -> int:
     from code_syncer.server import migrate
     from code_syncer.server.db import make_engine
 
-    settings = _settings(_config(args, ADMIN_FLAGS))
+    settings = _settings(_config(args, ADMIN_FLAGS, "admin"))
     settings.data_dir.mkdir(parents=True, exist_ok=True)
     migrate.upgrade(make_engine(settings.database_url))
+    return 0
+
+
+def cmd_repair_permissions(args: argparse.Namespace) -> int:
+    """Hand the state back to the service account, after showing what changes
+    (design §18.5, ADR-0028)."""
+    from code_syncer import access
+    from code_syncer.core.net import ConfigError
+
+    config_file = _config_file(args)
+    config = _config(args, REPAIR_FLAGS)
+    if not access.is_privileged():
+        where = "from an elevated console" if access.IS_WINDOWS else "as root"
+        print(f"repair-permissions changes owners and ACLs: run it {where}", file=sys.stderr)
+        return 1
+    # Only directories the configuration names: the defaults are relative to wherever
+    # this happens to run, and a whole tree changes owner.
+    data_dir = config.data_dir.resolve() if "data_dir" in config.model_fields_set else None
+    worker = config.worker
+    cache = worker.cache_dir.resolve() if "cache_dir" in worker.model_fields_set else None
+    trees = [p for p in (data_dir, cache) if p is not None]
+    for tree in trees:
+        access.refuse_system_dir(tree)
+    # The database files the start-up check looks at, wherever database.url puts them.
+    data = config.data_dir.resolve()
+    url = config.database.url or f"sqlite:///{data / 'code-syncer.db'}"
+    databases = [p for p in access.sqlite_files(url) if p.exists()]
+    if access.IS_WINDOWS:
+        if config_file is None:
+            raise ConfigError("--config is required: its directory is the data root")
+        user = args.user or access.SERVICE_ACCOUNT_WINDOWS
+        if not access.windows_account_exists(user):
+            hint = "" if args.user else " (is the code-syncer service registered?)"
+            raise ConfigError(f"no such account: {user}{hint}")
+        root = config_file.resolve().parent
+        actions = access.windows_plan(user, root, trees, databases)
+    else:
+        user = args.user or access.SERVICE_USER
+        tls = config.server.tls
+        files = [config_file, config.master_key_file, tls.cert, tls.key]
+        files += [worker.token_file, worker.tls.ca_file]
+        actions = access.posix_plan(user, [*trees, *databases], [p for p in files if p is not None])
+    if not actions:
+        print("nothing to change")
+        return 0
+    print("repair-permissions will:")
+    print(access.show(actions))
+    if not args.yes:
+        if not sys.stdin.isatty():
+            print("not applied: run it in a console to confirm, or pass --yes", file=sys.stderr)
+            return 1
+        if input("Apply these changes? [y/N] ").strip().lower() not in ("y", "yes"):
+            print("nothing changed")
+            return 1
+    failed = 0
+    for action in actions:
+        try:
+            action.apply()
+        except OSError as exc:
+            failed += 1
+            print(f"failed to {action.summary}: {exc}", file=sys.stderr)
+    if failed:
+        return 1
+    print("done")
     return 0
 
 
@@ -341,10 +452,26 @@ def build_parser() -> argparse.ArgumentParser:
     common(p)
     data_dir(p)
     p.set_defaults(func=cmd_reset_password)
+
+    p = sub.add_parser(
+        "repair-permissions",
+        help="give the data and cache back to the service account (asks first)",
+    )
+    common(p)
+    data_dir(p)
+    p.add_argument("--cache-dir", default=None, help="worker.cache_dir")
+    p.add_argument(
+        "--user",
+        default=None,
+        help="account to give them to (default: the service account the installer creates)",
+    )
+    p.add_argument("--yes", action="store_true", help="apply without asking")
+    p.set_defaults(func=cmd_repair_permissions)
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
+    from code_syncer.access import AccessError
     from code_syncer.core.net import ConfigError
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
@@ -360,6 +487,9 @@ def main(argv: list[str] | None = None) -> int:
             signal.signal(signal.SIGBREAK, _terminate)
     try:
         return int(args.func(args))
+    except AccessError as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
     except ConfigError as exc:
         print(f"configuration error: {exc}", file=sys.stderr)
         return 2
