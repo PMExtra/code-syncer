@@ -186,6 +186,48 @@ def test_worker_offline_and_recovered_req_ntf_01(p: Platform, receiver: Receiver
     assert _sent(p, receiver) == []
 
 
+def test_worker_offline_told_to_a_channel_added_later_req_ntf_03(
+    p: Platform, receiver: Receiver
+) -> None:
+    """No channel heard of the outage: no quiet period (design §13.2)."""
+    _, client = _worker(p, "w1")
+    _beat(client)
+    later = utcnow() + timedelta(minutes=6)
+    assert _check(p, later) == 0 and _states(p, "worker_offline") == 1  # nobody to tell
+    _channel(p, receiver)
+    assert _check(p, later + timedelta(minutes=1)) == 1
+    (sent,) = _sent(p, receiver)
+    assert sent["event"] == "worker_offline"
+    assert _check(p, later + timedelta(minutes=2)) == 0  # told: held back now
+
+
+def test_refused_worker_unheard_stays_refused_req_nfr_06_req_ntf_03(
+    p: Platform, receiver: Receiver
+) -> None:
+    """A refusal nobody heard of starts no quiet period, yet the worker still counts as
+    refused, not gone: no worker_offline for it (design §10.5, §13.2)."""
+    worker, client = _worker(p, "old")
+    _beat(client)  # served once, then upgraded the wrong way round
+    http = p.new_api().client
+    headers = {"Authorization": f"Bearer {worker['token']}", PROTOCOL_HEADER: "0"}
+
+    def refused() -> None:
+        response = http.post("/worker/v1/heartbeat", json={"version": "0.1"}, headers=headers)
+        assert response.status_code == 426
+
+    refused()  # no channel yet
+    later = utcnow() + timedelta(minutes=6)
+    assert _check(p, later) == 0
+    assert _states(p, "worker_incompatible") == 1 and _states(p, "worker_offline") == 0
+    _channel(p, receiver)
+    refused()  # told now
+    assert [n["event"] for n in _sent(p, receiver)] == ["worker_incompatible"]
+    assert _check(p, later + timedelta(minutes=1)) == 0 and _sent(p, receiver) == []
+    _beat(client)  # served with a supported version: the state goes, untold
+    assert _check(p) == 0 and _states(p, "worker_incompatible") == 0
+    assert _sent(p, receiver) == []
+
+
 def test_builtin_worker_is_not_watched_req_ntf_01(p: Platform, receiver: Receiver) -> None:
     _channel(p, receiver)
     p.agent.run_once()  # the builtin worker is seen

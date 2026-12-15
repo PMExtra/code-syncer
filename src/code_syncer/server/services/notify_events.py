@@ -10,7 +10,7 @@ from __future__ import annotations
 import hashlib
 from collections.abc import Sequence
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
 from sqlalchemy import delete, or_, select
@@ -36,6 +36,7 @@ if TYPE_CHECKING:
     from code_syncer.server.config import Settings
 
 JOB = "job"
+NEVER = datetime(1970, 1, 1, tzinfo=UTC)  # last_sent_at of a fault no channel heard of
 MAX_LINES = 20  # refs listed in one notification; the rest are counted
 
 TITLES = {
@@ -92,7 +93,8 @@ def run_events(
             fault.save()
         elif fault is None:
             _new_fault(db, job.id, failed, error, now)
-            _told_failure(db, job, base, failed, error, message, 0)
+            if not _told_failure(db, job, base, failed, error, message, 0):
+                unsent(db, JOB, job.id, "run_failed")
         else:
             fault.update(run.scope, failed, error)
             if not fault.outstanding_items and not fault.outstanding_errors:
@@ -111,8 +113,10 @@ def run_events(
             elif failing:
                 held_back = fault.judge(now, timedelta(hours=settings.notifications.quiet_hours))
                 fault.save()
-                if held_back is not None:
-                    _told_failure(db, job, base, failed, error, message, held_back)
+                if held_back is not None and not _told_failure(
+                    db, job, base, failed, error, message, held_back
+                ):
+                    unsent(db, JOB, job.id, "run_failed")
             else:
                 fault.save()  # some refs passed; others are still outstanding
     for event, action in (
@@ -143,7 +147,8 @@ Item = tuple[str, str, str, str]  # source ref, target remote, target ref, reaso
 
 @dataclass
 class _Fault:
-    """A job's ``run_failed`` state: what was told, what is still failing (§13.1, §13.2)."""
+    """A job's ``run_failed`` state: what was judged told (even if no channel heard it),
+    what is still failing (§13.1, §13.2)."""
 
     state: NotifyState
     known_items: set[Item]
@@ -251,14 +256,14 @@ def _told_failure(
     error: ErrorCode | None,
     message: str,
     held_back: int,
-) -> None:
+) -> int:
     lines = []
     if error is not None:
         lines.append(f"错误：{error}" + (f"（{message}）" if message else ""))
     lines += _listed([f"{remote}：{ref}（{code}）" for _, remote, ref, code in failed])
     if held_back:
         lines.append(f"上次通知后又发生 {held_back} 次相同的失败。")
-    enqueue(
+    return enqueue(
         db, job.team_id, job.id, "run_failed", {**base, "lines": lines, "suppressed": held_back}
     )
 
@@ -300,6 +305,21 @@ def fault(
     held_back = state.suppressed_count if state.fingerprint == fingerprint else 0
     state.fingerprint, state.last_sent_at, state.suppressed_count = fingerprint, now, 0
     return held_back
+
+
+def unsent(db: Session, subject_type: str, subject_id: str, event: str) -> None:
+    """The notice a fault let through reached no channel (none subscribed or enabled):
+    its quiet period does not start, so that a channel added meanwhile hears of the fault
+    the next time it occurs (design §13.2)."""
+    state = db.scalar(
+        select(NotifyState).where(
+            NotifyState.subject_type == subject_type,
+            NotifyState.subject_id == subject_id,
+            NotifyState.event == event,
+        )
+    )
+    if state is not None:
+        state.last_sent_at, state.suppressed_count = NEVER, 0
 
 
 def enqueue(

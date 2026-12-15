@@ -14,7 +14,7 @@ from sqlalchemy import delete, select
 from sqlalchemy.orm import Session
 
 from code_syncer.server.models import Credential, GitServer, NotifyState, Team, utcnow
-from code_syncer.server.services.notify_events import enqueue, fault
+from code_syncer.server.services.notify_events import enqueue, fault, unsent
 
 if TYPE_CHECKING:
     from code_syncer.server.config import Settings
@@ -84,8 +84,8 @@ def check_expiring(db: Session, settings: Settings, now: datetime | None = None)
             due.add(cred.id)
             fingerprint = f"expires:{cred.expires_at.date().isoformat()}"
             if fault(db, CREDENTIAL, cred.id, EXPIRING, fingerprint, now, settings) is not None:
-                _tell(db, cred, EXPIRING, _expiry_lines(cred.expires_at, left), now, settings)
-                told += 1
+                lines = _expiry_lines(cred.expires_at, left)
+                told += _tell(db, cred, EXPIRING, lines, now, settings) > 0
         if len(batch) < CHECK_BATCH:
             break
         after = batch[-1].id
@@ -137,7 +137,7 @@ def _tell(
     lines: list[str],
     now: datetime,
     settings: Settings,
-) -> None:
+) -> int:
     team = db.get(Team, cred.team_id)
     slug = team.slug if team is not None else cred.team_id
     server = db.get(GitServer, cred.git_server_id)
@@ -154,4 +154,7 @@ def _tell(
         "lines": [f"服务器：{server.name if server is not None else cred.git_server_id}", *lines],
         "link": link,
     }
-    enqueue(db, cred.team_id, None, event, payload)
+    queued = enqueue(db, cred.team_id, None, event, payload)
+    if not queued:
+        unsent(db, CREDENTIAL, cred.id, event)  # no quiet period for an unheard notice
+    return queued

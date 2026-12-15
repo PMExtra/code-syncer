@@ -243,6 +243,24 @@ def test_quiet_period_holds_until_24_hours_req_ntf_03(
     assert suppressed() == 0
 
 
+def test_channel_added_during_a_fault_hears_of_it_next_time_req_ntf_03(
+    p: Platform, receiver: Receiver, git_server: GitHttpServer
+) -> None:
+    """A notice that reached no channel does not start the quiet period (design §13.2)."""
+    job_id = _job(p, git_server)  # the source repository does not exist yet
+    assert _sync(p, job_id)["status"] == "failed"  # no channel yet: nobody is told
+    with p.app.state.sessionmaker() as db:
+        assert db.scalar(select(func.count()).select_from(NotifyOutbox)) == 0
+        state = db.scalar(select(NotifyState))
+        assert state is not None and state.last_sent_at == notify_events.NEVER
+    _channel(p, receiver.url)
+    assert _sync(p, job_id)["status"] == "failed"  # the same failure again
+    assert _deliver(p) == 1 and _events(receiver) == [["run_failed"]]
+    assert "又发生" not in json.loads(receiver.requests[-1].body)["text"]
+    _sync(p, job_id)  # now told: the quiet period holds it back
+    assert _deliver(p) == 0 and len(receiver.requests) == 1
+
+
 def test_forced_updates_and_deletions_are_told_req_ntf_01(
     p: Platform, receiver: Receiver, git_server: GitHttpServer
 ) -> None:

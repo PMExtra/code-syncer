@@ -186,6 +186,26 @@ def test_invalid_credentials_are_told_once_per_secret_req_ntf_01_req_ntf_03(
     assert _states(p) == 0 and len(_sent(p, receiver)) == 2
 
 
+def test_invalid_credential_told_to_a_channel_added_later_req_ntf_03(
+    p_servers: tuple[Platform, Servers], receiver: Receiver, git_server: GitHttpServer
+) -> None:
+    """No channel heard of the failure: no quiet period (design §13.2)."""
+    p, servers = p_servers
+    cred = servers.credential("gitlab")
+    git_server.api_tokens.clear()  # the token stops working
+
+    def test_connection() -> None:
+        task = inspect(p, {"credential_id": cred, "api": True})
+        assert run(p, task["id"])["error_code"] == "AUTH_FAILED"
+
+    test_connection()  # no channel yet
+    _channel(p, receiver)
+    test_connection()  # the same secret: told now
+    assert [n["event"] for n in _sent(p, receiver)] == ["credential_invalid"]
+    test_connection()  # and then held back
+    assert len(_sent(p, receiver)) == 1
+
+
 def test_credential_events_go_to_team_wide_subscriptions_req_ntf_03(
     p_servers: tuple[Platform, Servers], receiver: Receiver, git_server: GitHttpServer
 ) -> None:

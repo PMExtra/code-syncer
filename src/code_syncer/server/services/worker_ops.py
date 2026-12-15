@@ -19,7 +19,7 @@ from sqlalchemy.orm import Session
 from code_syncer.core.outcome import RunStatus
 from code_syncer.server.models import NotifyState, Run, SyncJob, Team, Worker, Zone, utcnow
 from code_syncer.server.schemas import QueueReason
-from code_syncer.server.services.notify_events import enqueue, fault
+from code_syncer.server.services.notify_events import enqueue, fault, unsent
 from code_syncer.server.services.runs import ONLINE_WINDOW, ClaimContext
 
 if TYPE_CHECKING:
@@ -42,6 +42,7 @@ def incompatible(db: Session, worker: Worker, version: int, settings: Settings) 
     held_back = fault(
         db, WORKER, worker.id, INCOMPATIBLE, _digest(f"protocol:{version}"), now, settings
     )
+    _note_refusal(db, worker.id, now)
     if held_back is None:
         return
     shown = str(version) if len(str(version)) <= 10 else str(version)[:10] + "…"
@@ -92,13 +93,11 @@ def _workers(db: Session, settings: Settings, now: datetime) -> int:
             if fault(db, WORKER, worker.id, OFFLINE, "offline", now, settings) is not None:
                 minutes = int(quiet.total_seconds() // 60)
                 lines = [f"Worker 已 {minutes} 分钟没有联系 Server。", _zones_line(db, worker)]
-                _tell(worker, OFFLINE, lines, now, settings, db)
-                told += 1
+                told += _tell(worker, OFFLINE, lines, now, settings, db) > 0
         elif worker.id in offline_states:
             db.delete(offline_states[worker.id])
             lines = ["Worker 已恢复与 Server 的联系。", _zones_line(db, worker)]
-            _tell(worker, RECOVERED, lines, now, settings, db)
-            told += 1
+            told += _tell(worker, RECOVERED, lines, now, settings, db) > 0
     # Disabled or deleted workers are no longer watched: their state goes untold.
     watched_ids = {w.id for w in watched}
     gone = [i for i in offline_states if i not in watched_ids]
@@ -116,7 +115,7 @@ def _workers(db: Session, settings: Settings, now: datetime) -> int:
 def _settle_incompatible(db: Session) -> set[str]:
     """Clear what no longer holds; the workers still refused.
 
-    A worker served since it was last told (a supported version), disabled or deleted
+    A worker served since it was last refused (a supported version), disabled or deleted
     has its state cleared untold. A refused worker may never have been served at all.
     """
     states = list(
@@ -144,13 +143,32 @@ def _settle_incompatible(db: Session) -> set[str]:
         served = (
             worker is not None
             and worker.last_seen_at is not None
-            and worker.last_seen_at > state.last_sent_at
+            and worker.last_seen_at > _refused_at(state)
         )
         if worker is None or served:
             db.delete(state)
         else:
             refused.add(state.subject_id)
     return refused
+
+
+def _note_refusal(db: Session, worker_id: str, now: datetime) -> None:
+    """When the worker was last refused: served after that, it has been upgraded. Not
+    ``last_sent_at``, which tells nothing when no channel heard the notice (§13.2)."""
+    state = db.scalar(
+        select(NotifyState).where(
+            NotifyState.subject_type == WORKER,
+            NotifyState.subject_id == worker_id,
+            NotifyState.event == INCOMPATIBLE,
+        )
+    )
+    if state is not None:
+        state.detail = {"refused_at": now.isoformat()}
+
+
+def _refused_at(state: NotifyState) -> datetime:
+    refused = (state.detail or {}).get("refused_at")
+    return datetime.fromisoformat(refused) if refused else state.last_sent_at
 
 
 def _starved(db: Session, settings: Settings, now: datetime) -> int:
@@ -196,8 +214,10 @@ def _starved(db: Session, settings: Settings, now: datetime) -> int:
         label = "、".join(names.get(i, i) for i in z) or "（无区域）"
         lines.append(f"{label}：{starved[frozenset(z)]} 个运行")
     payload = _payload(None, now, settings, lines)
-    enqueue(db, None, None, NO_WORKER, payload)
-    return 1
+    if enqueue(db, None, None, NO_WORKER, payload):
+        return 1
+    unsent(db, PLATFORM, "queue", NO_WORKER)  # no quiet period for an unheard notice
+    return 0
 
 
 # ---- queue reasons (REQ-EXE-04) --------------------------------------------------
@@ -292,5 +312,8 @@ def _payload(
 
 def _tell(
     worker: Worker, event: str, lines: list[str], now: datetime, settings: Settings, db: Session
-) -> None:
-    enqueue(db, None, None, event, _payload(worker, now, settings, lines))
+) -> int:
+    queued = enqueue(db, None, None, event, _payload(worker, now, settings, lines))
+    if not queued and event != RECOVERED:  # a recovery leaves no state behind
+        unsent(db, WORKER, worker.id, event)  # no quiet period for an unheard notice
+    return queued
