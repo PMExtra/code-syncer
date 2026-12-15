@@ -43,7 +43,7 @@ def test_0004_starts_the_schedules_of_existing_jobs(database_url: str, tmp_path:
     after the upgrade, as if they had just been saved (design §9.5)."""
     (tmp_path / "data").mkdir(exist_ok=True)
     engine = make_engine(database_url)
-    cfg = alembic_config(str(engine.url))
+    cfg = alembic_config()
     try:
         with engine.begin() as connection:
             cfg.attributes["connection"] = connection
@@ -88,7 +88,7 @@ def test_0007_upgrades_and_downgrades_with_runs_req_aud_07(
     """Existing runs and their triggers survive the retention migration both ways."""
     (tmp_path / "data").mkdir(exist_ok=True)
     engine = make_engine(database_url)
-    cfg = alembic_config(str(engine.url))
+    cfg = alembic_config()
     try:
         with engine.begin() as connection:
             cfg.attributes["connection"] = connection
@@ -117,7 +117,7 @@ def test_0008_round_trip_with_a_credential_in_use_adr_0020(
     """Credentials that job remotes point to survive 0008 down and up again."""
     (tmp_path / "data").mkdir(exist_ok=True)
     engine = make_engine(database_url)
-    cfg = alembic_config(str(engine.url))
+    cfg = alembic_config()
     try:
         upgrade(engine)
         with engine.begin() as connection:

@@ -1,5 +1,7 @@
 from pathlib import Path
 
+import pytest
+from alembic import command
 from sqlalchemy import text
 
 from code_syncer.server.db import make_engine, make_sessionmaker
@@ -32,15 +34,23 @@ def test_migrations_run_where_the_database_path_needs_percent_encoding_req_nfr_0
     tmp_path: Path,
 ) -> None:
     """SQLite URLs percent-encode the file path, as with every Windows path (C%3A%5C...);
-    Alembic must still be able to read the URL back (REQ-NFR-01)."""
+    Alembic's configuration, where % is special, holds no URL: migrations run on the
+    connection given to them, which also keeps the password out of it (REQ-NFR-01)."""
     data = tmp_path / "100% data"
     data.mkdir()
     engine = make_engine(f"sqlite:///{data / 'code-syncer.db'}")
     assert "%" in str(engine.url)
     try:
-        assert alembic_config(str(engine.url)).get_main_option("sqlalchemy.url") == str(engine.url)
+        assert alembic_config().get_main_option("sqlalchemy.url") is None
         upgrade(engine)
         with engine.connect() as connection:
             assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar()
     finally:
         engine.dispose()
+
+
+def test_migrations_need_a_connection() -> None:
+    """No URL in Alembic's configuration: without a connection there is nothing to run
+    on, said plainly (the URL it once had would not have connected anyway)."""
+    with pytest.raises(RuntimeError, match="attributes\\['connection'\\]"):
+        command.upgrade(alembic_config(), "head")
